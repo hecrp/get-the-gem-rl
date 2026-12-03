@@ -40,8 +40,11 @@ from torch import nn
 from torch.distributions import Categorical
 
 from game.replay_store import append_jsonl, atomic_write_json
+from pcg import ALL_PRESETS as PRESETS, PRESETS_V2, LevelDistribution
 
-from .env import GRID_CHANNELS, VEC_FIELDS, GemEnv
+from .env import GRID_CHANNELS, VEC_FIELDS, GemEnv, grid_shape as observation_grid_shape
+from .places import wrap_places
+from .rnd import RND
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_START_SEED = 1_000_000          # [0, 1e6) train, [1e6, 2e6) test
@@ -56,33 +59,99 @@ def _init(layer, std=np.sqrt(2), bias=0.0):
 
 
 class Agent(nn.Module):
-    def __init__(self, grid_shape, vec_dim, n_actions, hidden=256):
+    def __init__(self, grid_shape, vec_dim, n_actions, hidden=256, *,
+                 recurrent=False, compact=False):
         super().__init__()
         c, h, w = grid_shape
-        self.cnn = nn.Sequential(
-            _init(nn.Conv2d(c, 32, 3, padding=1)), nn.ReLU(),
-            _init(nn.Conv2d(32, 64, 3, stride=2, padding=1)), nn.ReLU(),
-            _init(nn.Conv2d(64, 64, 3, stride=2, padding=1)), nn.ReLU(),
-            nn.Flatten())
+        if compact:
+            self.cnn = nn.Sequential(
+                _init(nn.Conv2d(c, 8, 3, stride=2, padding=1)), nn.ReLU(),
+                _init(nn.Conv2d(8, 16, 3, stride=2, padding=1)), nn.ReLU(), nn.Flatten())
+            hidden = 96
+        else:
+            self.cnn = nn.Sequential(
+                _init(nn.Conv2d(c, 32, 3, padding=1)), nn.ReLU(),
+                _init(nn.Conv2d(32, 64, 3, stride=2, padding=1)), nn.ReLU(),
+                _init(nn.Conv2d(64, 64, 3, stride=2, padding=1)), nn.ReLU(),
+                nn.Flatten())
         with torch.no_grad():
             n_flat = self.cnn(torch.zeros(1, c, h, w)).shape[1]
         self.vec = nn.Sequential(_init(nn.Linear(vec_dim, 64)), nn.ReLU())
         self.body = nn.Sequential(_init(nn.Linear(n_flat + 64, hidden)), nn.ReLU())
         self.actor = _init(nn.Linear(hidden, n_actions), std=0.01)
         self.critic = _init(nn.Linear(hidden, 1), std=1.0)
+        with torch.random.fork_rng(devices=[]):
+            self.memory = nn.GRU(hidden, hidden) if recurrent else None
+
+    def initialise_from(self, weights, insert_at=None, insert=0):
+        """Load weights; input channels the source lacks (coarse view, explored
+        map) get zero weight, so the policy's logits and values start unchanged.
+        `insert` zero channels go at index `insert_at` (a coarse view sits
+        between the local channels and the place channels); the rest are appended."""
+        kernel = weights['cnn.0.weight']
+        if insert:
+            pad = kernel.new_zeros(kernel.shape[0], insert, *kernel.shape[2:])
+            kernel = torch.cat((kernel[:, :insert_at], pad, kernel[:, insert_at:]), dim=1)
+            weights = {**weights, 'cnn.0.weight': kernel}
+        extra = self.cnn[0].in_channels - kernel.shape[1]
+        if extra > 0:   # new input channels (coarse view, explored map) start with zero weight
+            pad = kernel.new_zeros(kernel.shape[0], extra, *kernel.shape[2:])
+            weights = {**weights, 'cnn.0.weight': torch.cat((kernel, pad), dim=1)}
+        if self.memory is not None and not any(k.startswith('memory.') for k in weights):
+            # A feed-forward source: zero the GRU's candidate block so its state
+            # stays 0 (and the residual context adds nothing) until training
+            # moves the input weights, which still receive gradient.
+            h = self.memory.hidden_size
+            with torch.no_grad():
+                for name in ('weight_ih_l0', 'weight_hh_l0', 'bias_ih_l0', 'bias_hh_l0'):
+                    getattr(self.memory, name)[2 * h:].zero_()
+            weights = {**weights, **{f'memory.{k}': v for k, v in self.memory.state_dict().items()}}
+        self.load_state_dict(weights)
 
     def _features(self, grid, vec):
         return self.body(torch.cat([self.cnn(grid.float()), self.vec(vec)], dim=1))
 
     def value(self, grid, vec):
-        return self.critic(self._features(grid, vec)).squeeze(-1)
+        z, _ = self.step_features(grid, vec)
+        return self.critic(z).squeeze(-1)
 
-    def act(self, grid, vec, action=None, greedy=False):
+    def act(self, grid, vec, action=None, greedy=False, detach_critic=False):
+        z, _ = self.step_features(grid, vec)
+        return self.action_value(z, action, greedy, detach_critic)
+
+    def initial_memory(self, n):
+        return None if self.memory is None else self.actor.weight.new_zeros(n, self.memory.hidden_size)
+
+    def step_features(self, grid, vec, memory=None):
         z = self._features(grid, vec)
-        dist = Categorical(logits=self.actor(z))
+        if self.memory is None:
+            return z, None
+        if memory is None:
+            memory = self.initial_memory(len(z))
+        context, memory = self.memory(z.unsqueeze(0), memory.unsqueeze(0))
+        return z + context[0], memory[0]
+
+    def sequence_features(self, grid, vec, memory, resets):
+        """Unroll time-major chunks and clear history at episode boundaries."""
+        t, n = grid.shape[:2]
+        z = self._features(grid.flatten(0, 1), vec.flatten(0, 1)).reshape(t, n, -1)
+        boundaries = resets[1:].any(dim=1).nonzero().flatten().add(1).tolist()
+        boundaries = [0, *boundaries, t]
+        memory = memory.unsqueeze(0)
+        outputs = []
+        for start, stop in zip(boundaries, boundaries[1:]):
+            mask = resets[start].to(z.device).view(1, n, 1)
+            memory = memory.masked_fill(mask, 0)
+            context, memory = self.memory(z[start:stop], memory)
+            outputs.append(context)
+        return z + torch.cat(outputs)
+
+    def action_value(self, z, action=None, greedy=False, detach_critic=False):
+        dist = Categorical(logits=self.actor(z), validate_args=False)
         if action is None:
             action = dist.probs.argmax(-1) if greedy else dist.sample()
-        return action, dist.log_prob(action), dist.entropy(), self.critic(z).squeeze(-1)
+        value = self.critic(z.detach() if detach_critic else z)
+        return action, dist.log_prob(action), dist.entropy(), value.squeeze(-1)
 
 
 # -- environments --------------------------------------------------------------
@@ -95,24 +164,49 @@ def _parse_levels(text):
     return out
 
 
+class DoorLayoutSampler:
+    """Reweight realized v2 layouts for training; preserve geometry, clock and map refs."""
+
+    def __init__(self, source, route_fraction):
+        self.source = source
+        self.route_fraction = route_fraction
+        self.last_ref = None
+        self.route_count = 0
+        self.total_count = 0
+
+    def sample(self, rng):
+        want_route = rng.random() < self.route_fraction
+        for _ in range(128):
+            level = self.source.sample(rng)
+            route = level.metadata['door_waypoint'] > 0
+            if route == want_route:
+                self.last_ref = self.source.last_ref
+                self.total_count += 1
+                self.route_count += int(route)
+                return level
+        raise RuntimeError(f'No matching v2 level found in 128 draws (route={want_route})')
+
+
 def level_source(args, test=False):
     """Built-in level list, or a pcg LevelDistribution (train or test seeds)."""
     if args.preset is None:
         return _parse_levels(args.levels)
-    from pcg import PRESETS, LevelDistribution
     if test:
         return LevelDistribution(PRESETS[args.preset], TEST_START_SEED, args.eval_levels)
+    if getattr(args, 'level_cache', None):
+        # Same seeds, levels and refs as LevelDistribution, without generating them.
+        from pcg.level_cache import CachedLevelDistribution
+        return CachedLevelDistribution(PRESETS[args.preset], args.start_seed, args.num_levels,
+                                       path=args.level_cache)
     return LevelDistribution(PRESETS[args.preset], args.start_seed, args.num_levels)
 
 
-def make_vec_env(levels, n, args):
-    def thunk():
-        return GemEnv(levels=levels, frame_skip=args.frame_skip,
-                      gem_reward=args.gem_reward, death_penalty=args.death_penalty,
-                      step_penalty=args.step_penalty, goal_vector=not args.no_goal_vector,
-                      distance_shaping=args.distance_shaping)
-    return gym.vector.SyncVectorEnv([thunk for _ in range(n)],
-                                    autoreset_mode=gym.vector.AutoresetMode.SAME_STEP)
+def make_vec_env(levels, n, args, *, secondary=None, demos=None, workers=0, safety=False):
+    """``n`` environments (see ``rl.vec``); ``workers`` > 1 steps them in that many
+    processes; ``safety`` adds fatal-action labels (``rl.safety``) to the infos."""
+    from .vec import vector_env
+    return vector_env(levels, n, args, secondary=secondary, demos=demos, workers=workers,
+                      safety=safety)
 
 
 def to_tensors(obs, device):
@@ -128,29 +222,56 @@ def final_obs_at(final_obs, i):
     return final_obs[i]
 
 
+def transition_grids(obs, info, done):
+    """Recover the final views before SAME_STEP replaces them with reset views."""
+    grids = obs['grid'].copy()
+    for i in np.flatnonzero(done):
+        grids[i] = final_obs_at(info['final_obs'], i)['grid']
+    return grids
+
+
+def gem_events(info, done):
+    events = info['gem_collected_event'].copy()
+    if done.any():
+        events[done] = info['final_info']['gem_collected_event'][done]
+    return events
+
+
 # -- evaluation ----------------------------------------------------------------
 
 @torch.no_grad()
 def evaluate(agent, levels, episodes, args, device, greedy=False, seed=12345):
-    """Success rate over ``episodes`` episodes on ``levels`` (vectorised)."""
+    """Success rate over ``episodes`` episodes on ``levels`` (vectorised).
+
+    Each env plays a fixed quota of episodes and every one counts, so long
+    episodes are not under-represented (taking the first ``episodes`` to
+    finish would favour short wins and quick deaths). With a fixed ``seed``
+    every evaluation sees the same levels."""
     n = min(args.eval_envs, episodes)
+    quota = np.full(n, episodes // n)
+    quota[:episodes % n] += 1
     envs = make_vec_env(levels, n, args)
     obs, _ = envs.reset(seed=seed)
     wins, gems, returns = [], [], []
     ep_ret = np.zeros(n)
-    while len(wins) < episodes:
+    memory = agent.initial_memory(n)
+    while quota.any():
         g, v = to_tensors(obs, device)
-        action, *_ = agent.act(g, v, greedy=greedy)
+        z, memory = agent.step_features(g, v, memory)
+        action, *_ = agent.action_value(z, greedy=greedy)
         obs, reward, term, trunc, info = envs.step(action.cpu().numpy())
+        if memory is not None:
+            memory.masked_fill_(torch.as_tensor(term | trunc, device=device)[:, None], 0)
         ep_ret += reward
         for i in np.flatnonzero(term | trunc):
-            fi = info['final_info']
-            wins.append(bool(fi['is_success'][i]))
-            gems.append(bool(fi['has_gem'][i]))
-            returns.append(ep_ret[i])
+            if quota[i]:
+                fi = info['final_info']
+                wins.append(bool(fi['is_success'][i]))
+                gems.append(bool(fi['has_gem'][i]))
+                returns.append(ep_ret[i])
+                quota[i] -= 1
             ep_ret[i] = 0.0
     envs.close()
-    wins, gems, returns = wins[:episodes], gems[:episodes], returns[:episodes]
     return {'episodes': episodes, 'success_rate': float(np.mean(wins)),
             'gem_rate': float(np.mean(gems)), 'mean_return': float(np.mean(returns))}
 
@@ -199,17 +320,90 @@ def parse_args(argv=None):
     src = ap.add_argument_group('levels')
     src.add_argument('--levels', default='1-6', help='built-in levels, e.g. 1-6')
     src.add_argument('--preset', default=None, help='pcg preset; overrides --levels')
+    src.add_argument('--mix-preset', choices=tuple(PRESETS),
+                     help='allocate half the training environments to a second preset')
+    src.add_argument('--mix-envs', type=int, default=None,
+                     help='how many training environments play --mix-preset (default: half)')
+    src.add_argument('--plr', action='store_true',
+                     help='prioritised level replay over the finite training set (rl.plr)')
+    src.add_argument('--plr-replay-prob', type=float, default=0.5)
+    src.add_argument('--plr-beta', type=float, default=0.3, help='rank temperature')
+    src.add_argument('--plr-rho', type=float, default=0.3, help='staleness weight')
+    src.add_argument('--plr-warmup', type=int, default=200, help='levels scored before replay starts')
     src.add_argument('--start-seed', type=int, default=0)
     src.add_argument('--num-levels', type=int, default=200, help='0 = unbounded')
+    src.add_argument('--level-cache', metavar='FILE', default=None,
+                     help='pre-generated training levels (pcg.level_cache) covering the seed range')
+    src.add_argument('--mix-level-cache', metavar='FILE', default=None,
+                     help='pre-generated levels of --mix-preset over the same seed range')
+    src.add_argument('--train-route-fraction', type=float, default=None,
+                     help='sample this fraction of training episodes with a realized route door (unbounded v2)')
     env = ap.add_argument_group('environment')
+    env.add_argument('--start-curriculum', action='store_true',
+                     help='mix normal training starts with progressively earlier route ledges')
+    env.add_argument('--bounded-goal', action='store_true',
+                     help='preserve bearing while bounding distant goal offsets to one screen')
+    env.add_argument('--coarse-view', action='store_true',
+                     help='append a second grid with 4x4 tiles per cell')
     env.add_argument('--frame-skip', type=int, default=4)
+    env.add_argument('--terminal-clock', action='store_true',
+                     help='treat expiry of the in-game clock as a terminal loss for value targets')
+    env.add_argument('--win-reward', type=float, default=1.0)
     env.add_argument('--gem-reward', type=float, default=0.5)
     env.add_argument('--death-penalty', type=float, default=0.0)
+    env.add_argument('--room-respawn', action='store_true',
+                     help='in room-chain levels a death puts the player back at its room entry (same clock)')
     env.add_argument('--step-penalty', type=float, default=0.0)
     env.add_argument('--distance-shaping', type=float, default=0.0,
                      help='potential-based shaping coefficient (0 = off)')
+    env.add_argument('--discounted-shaping', action='store_true',
+                     help='use PPO gamma and zero terminal potential for distance shaping')
     env.add_argument('--no-goal-vector', action='store_true')
     ppo = ap.add_argument_group('ppo')
+    ppo.add_argument('--compact-encoder', action='store_true',
+                     help='use a smaller visual encoder for CPU experiments')
+    ppo.add_argument('--recurrent', action='store_true', help='add a GRU with per-episode memory')
+    ppo.add_argument('--rnd-coef', type=float, default=0.,
+                     help='weight of the observation-based curiosity advantage (0 = off)')
+    ppo.add_argument('--rnd-gamma', type=float, default=.99,
+                     help='discount of the continuing curiosity reward')
+    ppo.add_argument('--sequence-length', type=int, default=16,
+                     help='recurrent training chunk length')
+    ppo.add_argument('--detach-critic', action='store_true',
+                     help='let only the actor and entropy losses update the shared encoder')
+    ppo.add_argument('--place-coef', type=float, default=0.,
+                     help='episodic bonus for each newly visited world region (0 = off)')
+    ppo.add_argument('--place-cell', type=int, default=32, help='region size in pixels')
+    ppo.add_argument('--height-coef', type=float, default=0.,
+                     help='bonus per new place-cell band climbed above the episode record (0 = off)')
+    ppo.add_argument('--lifelong-cap', type=float, default=0.,
+                     help='max multiplier of the place bonus for rarely reached displacements '
+                          'from spawn, counted over the whole run (0 = off)')
+    ppo.add_argument('--odometry', action='store_true',
+                     help='append the displacement from spawn to the vector observation')
+    ppo.add_argument('--observed-goal-memory', action='store_true',
+                     help='fill blind goal offsets from past sightings and odometry')
+    ppo.add_argument('--breadcrumbs', action='store_true',
+                     help='add a grid channel marking regions visited this episode')
+    ppo.add_argument('--explore-map', action='store_true',
+                     help='two coarse channels: cells visited this episode and outside the world')
+    ppo.add_argument('--map-cell', type=int, default=64, help='explored-map cell size in pixels')
+    ppo.add_argument('--landmarks', action='store_true',
+                     help='with --explore-map: two more channels marking where the door and '
+                          'the gem have been seen this episode')
+    ppo.add_argument('--place-after-gem', type=float, default=1.0,
+                     help='multiplier of the place bonus once the gem is held (1 = unchanged)')
+    ppo.add_argument('--demo-starts', metavar='DIR', default=None,
+                     help='folder of planner demonstrations (rl.demo_start); some training episodes '
+                          'start part-way through one')
+    ppo.add_argument('--demo-start-prob', type=float, default=0.5,
+                     help='probability a training reset starts from a demonstration state')
+    ppo.add_argument('--safety-coef', type=float, default=0.0,
+                     help='auxiliary loss on simulator-labelled fatal actions (rl.safety); 0 = off')
+    ppo.add_argument('--safety-horizon', type=int, default=6,
+                     help='decisions an action must leave survivable to count as safe')
+    ppo.add_argument('--env-workers', type=int, default=0,
+                     help='step the training environments in this many processes (0 = in-process)')
     ppo.add_argument('--total-steps', type=int, default=2_000_000, help='env steps')
     ppo.add_argument('--num-envs', type=int, default=32)
     ppo.add_argument('--num-steps', type=int, default=128, help='rollout length')
@@ -222,6 +416,17 @@ def parse_args(argv=None):
     ppo.add_argument('--ent-coef', type=float, default=0.01)
     ppo.add_argument('--vf-coef', type=float, default=0.5)
     ppo.add_argument('--max-grad-norm', type=float, default=0.5)
+    ppo.add_argument('--kickstart', metavar='MODEL', default=None,
+                     help="teacher policy (a feed-forward model.pt): add KL(teacher || agent) "
+                          "on the agent's own rollout states to the loss")
+    ppo.add_argument('--kickstart-coef', type=float, default=1.0,
+                     help='weight of the kickstarting KL at the start')
+    ppo.add_argument('--kickstart-steps', type=int, default=0,
+                     help='anneal the kickstarting weight linearly to 0 over this many env '
+                          'steps (0 = constant)')
+    ppo.add_argument('--value-warmup', type=int, default=0,
+                     help='first N updates train only the critic head (policy and body '
+                          'frozen), e.g. after behaviour cloning left the critic untrained')
     run = ap.add_argument_group('run')
     run.add_argument('--seed', type=int, default=1)
     run.add_argument('--name', default=None)
@@ -247,9 +452,28 @@ def parse_args(argv=None):
                      help='updates between replay recordings of the current policy (0 = off)')
     obs.add_argument('--replay-n', type=int, default=8,
                      help='replays per recording (half greedy, half sampled)')
-    obs.add_argument('--resume', nargs='?', const='latest', default=None,
+    start = ap.add_mutually_exclusive_group()
+    start.add_argument('--resume', nargs='?', const='latest', default=None,
                      help='resume the run from CKPT (default: its latest checkpoint)')
-    return ap.parse_args(argv)
+    start.add_argument('--init-from', metavar='MODEL', help='initialise a fresh run '
+                       'from actor and critic weights in an exported model.pt')
+    args = ap.parse_args(argv)
+    if args.mix_preset and (not args.preset or args.num_envs < 2):
+        ap.error('--mix-preset requires --preset and at least two environments')
+    if args.mix_envs is not None and not (args.mix_preset and 0 < args.mix_envs < args.num_envs):
+        ap.error('--mix-envs needs --mix-preset and a count between 1 and --num-envs - 1')
+    if args.plr and (not args.preset or not args.num_levels or args.train_route_fraction is not None
+                     or not 0 <= args.plr_replay_prob <= 1 or args.plr_beta <= 0
+                     or not 0 <= args.plr_rho <= 1):
+        ap.error('--plr needs a preset with a finite --num-levels and valid PLR parameters')
+    if not np.isfinite(args.rnd_coef) or args.rnd_coef < 0 or not 0 <= args.rnd_gamma < 1:
+        ap.error('RND requires a finite nonnegative coefficient and discount in [0, 1)')
+    if args.observed_goal_memory and not (args.odometry and args.no_goal_vector):
+        ap.error('--observed-goal-memory needs --odometry and --no-goal-vector')
+    if args.train_route_fraction is not None and (args.preset not in PRESETS_V2 or
+            args.num_levels != 0 or not 0 <= args.train_route_fraction <= 1 or args.mix_preset):
+        ap.error('--train-route-fraction requires one unbounded v2 preset and a fraction in [0, 1]')
+    return args
 
 
 # Flags that may differ on --resume (operational, not part of the experiment).
@@ -431,7 +655,14 @@ def train(args):
         # The experiment is the checkpoint's; only operational flags given
         # explicitly now override it.
         keep = {k: getattr(args, k) for k in ('resume', 'name', 'runs_dir')}
-        for key, value in resume_ckpt['config'].items():
+        saved_config = {'terminal_clock': False, 'observed_goal_memory': False, 'train_route_fraction': None,
+                        'discounted_shaping': False, 'coarse_view': False, 'init_from': None,
+                        'bounded_goal': False, 'start_curriculum': False, 'detach_critic': False, 'mix_preset': None,
+                        'recurrent': False, 'compact_encoder': False, 'sequence_length': 16,
+                        'mix_envs': None, 'mix_level_cache': None, 'plr': False, 'safety_coef': 0.0, 'safety_horizon': 6,
+                        'rnd_coef': 0., 'rnd_gamma': .99, 'room_respawn': False,
+                        **resume_ckpt['config']}
+        for key, value in saved_config.items():
             if key.startswith('_'):
                 continue
             if key in RESUME_OVERRIDES and key in explicit:
@@ -453,30 +684,112 @@ def train(args):
     print(f'device: {device}', flush=True)
     name = _run_name(args)
     out = runs_root / name
+    initial_weights = None
+    if args.init_from and resume_ckpt is None:
+        if out.exists() and any(out.iterdir()):
+            raise SystemExit('--init-from needs a fresh output directory; choose another --name')
+        initial_weights = torch.load(args.init_from, map_location='cpu', weights_only=True)['model']
+    probe = make_vec_env(level_source(args), 1, args)
+    grid_shape = probe.single_observation_space['grid'].shape
+    vec_dim = probe.single_observation_space['vec'].shape[0]
+    probe.close()
+    architecture = dict(recurrent=args.recurrent, compact=args.compact_encoder)
+    agent = Agent(grid_shape, vec_dim, 6, **architecture).to(device)
+    if initial_weights is not None:
+        source_config = Path(args.init_from).parent / 'config.json'
+        parent_config = json.loads(source_config.read_text()) if source_config.exists() else {}
+        source_coarse = parent_config.get('coarse_view', False)
+        if (getattr(args, 'observed_goal_memory', False) and parent_config.get('no_goal_vector')
+                and not parent_config.get('observed_goal_memory')):
+            from .env import GOAL_FIELDS
+            # These inputs were always zero for the parent. Preserve its initial logits.
+            initial_weights['vec.0.weight'][:, GOAL_FIELDS] = 0
+        new_coarse = getattr(args, 'coarse_view', False) and not source_coarse
+        agent.initialise_from(initial_weights, insert_at=len(GRID_CHANNELS),
+                              insert=len(GRID_CHANNELS) if new_coarse else 0)
     out.mkdir(parents=True, exist_ok=True)
     config = {k: v for k, v in vars(args).items() if not k.startswith('_')}
     (out / 'config.json').write_text(json.dumps(config, indent=2))
 
-    envs = make_vec_env(level_source(args), args.num_envs, args)
-    grid_shape = (len(GRID_CHANNELS), 21, 31)
-    agent = Agent(grid_shape, len(VEC_FIELDS), 6).to(device)
-    optim = torch.optim.Adam(agent.parameters(), lr=args.lr, eps=1e-5)
+    secondary = None
+    if args.mix_preset:
+        if args.mix_level_cache:
+            from pcg.level_cache import CachedLevelDistribution
+            secondary = CachedLevelDistribution(PRESETS[args.mix_preset], args.start_seed,
+                                                args.num_levels, path=args.mix_level_cache)
+        else:
+            secondary = LevelDistribution(PRESETS[args.mix_preset], args.start_seed, args.num_levels)
+    training_levels = level_source(args)
+    if args.train_route_fraction is not None:
+        training_levels = DoorLayoutSampler(training_levels, args.train_route_fraction)
+    replay = None
+    if args.plr:
+        from .plr import LevelReplay, ReplayLevels
+        from .vec import secondary_count
+        training_levels = ReplayLevels(training_levels)
+        replay = LevelReplay(len(training_levels), replay_prob=args.plr_replay_prob,
+                             beta=args.plr_beta, rho=args.plr_rho, warmup=args.plr_warmup)
+        plr_envs = range(secondary_count(args.num_envs, args) if secondary is not None else 0,
+                         args.num_envs)
+    demos = None
+    if getattr(args, 'demo_starts', None):
+        from .demo_start import load_demos
+        demos = load_demos(args.demo_starts)
+        print(f'demo starts: {len(demos)} winning demonstrations, p={args.demo_start_prob}', flush=True)
+    safety = getattr(args, 'safety_coef', 0.0) > 0
+    envs = make_vec_env(training_levels, args.num_envs, args, secondary=secondary, demos=demos,
+                        workers=getattr(args, 'env_workers', 0), safety=safety)
+    parameters = list(agent.parameters())
+    rnd = None
+    if args.rnd_coef:
+        with torch.random.fork_rng(devices=[]):
+            rnd = RND(grid_shape, agent.actor.in_features, args.num_envs, args.rnd_gamma).to(device)
+        parameters.extend(rnd.critic.parameters())
+        rnd_optim = torch.optim.Adam(rnd.predictor.parameters(), lr=1e-3)
+    optim = torch.optim.Adam(parameters, lr=args.lr, eps=1e-5)
+    teacher = None
+    if getattr(args, 'kickstart', None):
+        teacher = Agent(grid_shape, vec_dim, 6).to(device)
+        teacher.load_state_dict(torch.load(args.kickstart, map_location='cpu',
+                                           weights_only=True)['model'])
+        teacher.eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+    kick_kl = None
 
     T, N = args.num_steps, args.num_envs
     batch = T * N
     mb = batch // args.minibatches
+    seq = args.sequence_length
+    if args.recurrent and (seq < 1 or T % seq or (batch // seq) % args.minibatches):
+        envs.close()
+        raise ValueError('Recurrent PPO needs rollouts divisible by sequence length '
+                         'and an equal number of sequences per minibatch')
     updates = max(1, args.total_steps // batch)
     buf_grid = torch.zeros((T, N, *grid_shape), dtype=torch.uint8)
-    buf_vec = torch.zeros((T, N, len(VEC_FIELDS)))
+    buf_vec = torch.zeros((T, N, vec_dim))
     buf_act = torch.zeros((T, N), dtype=torch.long)
     buf_logp = torch.zeros((T, N))
     buf_rew = torch.zeros((T, N))
     buf_done = torch.zeros((T, N))
     buf_val = torch.zeros((T, N))
+    if safety:
+        buf_fatal = torch.zeros((T, N, 6), dtype=torch.bool)
+    if rnd is not None:
+        rnd_grid = torch.empty_like(buf_grid)
+        rnd_values = torch.empty_like(buf_val)
+        continuing = torch.zeros_like(buf_done)
+    memory = agent.initial_memory(N)
+    if args.recurrent:
+        mem_start = torch.zeros((T // seq, N, memory.size(-1)))
+        starts = torch.zeros(T, N, dtype=torch.bool)
+        episode_start = torch.ones(N, dtype=torch.bool)
 
     start_update, episodes, seconds_before = 0, 0, 0.0
+    total_gem_events, first_gem_decision = 0, None
     recent = deque(maxlen=200)            # (return, won, has_gem)
     recent_len = deque(maxlen=200)        # engine steps per finished episode
+    recent_places = deque(maxlen=200)     # (climb, places) with --odometry/--place-coef
     if resume_ckpt is not None:
         agent.load_state_dict(resume_ckpt['model'])
         optim.load_state_dict(resume_ckpt['optimizer'])
@@ -485,14 +798,35 @@ def train(args):
         seconds_before = float(resume_ckpt.get('train_seconds', 0.0))
         recent.extend(tuple(x) for x in resume_ckpt.get('recent', ()))
         recent_len.extend(resume_ckpt.get('recent_len', ()))
+        total_gem_events = resume_ckpt.get('train_gem_events', 0)
+        first_gem_decision = resume_ckpt.get('first_gem_decision')
+        if replay is not None and 'plr' in resume_ckpt:
+            replay.load_state_dict(resume_ckpt['plr'])
+        if rnd is not None:
+            exploration = resume_ckpt['rnd']
+            rnd.load_state_dict(exploration['model'])
+            rnd_optim.load_state_dict(exploration['optimizer'])
+            rnd.load_normalization_state(exploration['normalization'])
 
     # Rollout buffers live on the CPU; the network runs on ``device``.
     # On resume the envs restart (episodes in flight are not checkpointed),
     # with a seed that depends on the update so levels do not repeat.
-    obs, _ = envs.reset(seed=args.seed if resume_ckpt is None else args.seed + start_update)
+    if args.start_curriculum:
+        envs.call('set_curriculum_progress', min(1., start_update / max(1, updates - 1)))
+    if replay is not None:
+        envs.call('set_level_weights', replay.weights())
+    obs, reset_info = envs.reset(seed=args.seed if resume_ckpt is None else args.seed + start_update)
+    if replay is not None:
+        from .plr import EpisodeScores
+        scorer = EpisodeScores(replay, plr_envs, args.start_seed)
+        for i in plr_envs:
+            scorer.begin(i, reset_info['level_ref']['seed'][i])
     if resume_ckpt is not None and 'rng' in resume_ckpt:
         _set_rng_state(resume_ckpt['rng'])
     grid, vec = to_tensors(obs, 'cpu')
+    if safety:
+        fatal = torch.as_tensor(reset_info['fatal'] > 0)
+        safety_stats = [0.0, 0.0, 0]              # critical decisions, P(fatal) on them, minibatches
     ep_ret = np.zeros(N)
     header = ['update', 'env_steps', 'sps', 'episodes', 'return', 'success',
               'gem_rate', 'pg_loss', 'v_loss', 'entropy', 'approx_kl',
@@ -538,61 +872,151 @@ def train(args):
 
     def save_checkpoint(u):
         path = ckpt_dir / f'update_{u:06d}.pt'
-        _atomic_torch_save({
+        checkpoint = {
             'model': {k: v.cpu() for k, v in agent.state_dict().items()},
             'optimizer': _to_cpu(optim.state_dict()),
             'update': u, 'env_steps': u * batch, 'episodes': episodes,
             'updates_total': updates, 'recent': list(recent), 'recent_len': list(recent_len),
             'config': config, 'rng': _rng_state(),
-            'train_seconds': seconds_before + time.perf_counter() - start}, path)
+            'train_gem_events': total_gem_events, 'first_gem_decision': first_gem_decision,
+            'train_seconds': seconds_before + time.perf_counter() - start}
+        if replay is not None:
+            checkpoint['plr'] = replay.state_dict()
+        if rnd is not None:
+            checkpoint['rnd'] = dict(model=_to_cpu(rnd.state_dict()),
+                                     optimizer=_to_cpu(rnd_optim.state_dict()),
+                                     normalization=rnd.normalization_state())
+        _atomic_torch_save(checkpoint, path)
         _prune_checkpoints(ckpt_dir, args.ckpt_keep, args.ckpt_thin)
         status['last_ckpt'] = str(path.relative_to(out))
         return str(path.relative_to(out))
 
     try:
         for update in range(start_update + 1, updates + 1):
+            if args.start_curriculum:
+                envs.call('set_curriculum_progress', (update - 1) / max(1, updates - 1))
             frac = 1.0 - (update - 1) / updates
             optim.param_groups[0]['lr'] = frac * args.lr
+            warming = update <= getattr(args, 'value_warmup', 0)
+            kick_coef = 0.0
+            if teacher is not None:
+                kick_coef = args.kickstart_coef
+                if args.kickstart_steps:
+                    kick_coef *= max(0.0, 1.0 - (update - 1) * batch / args.kickstart_steps)
+            if replay is not None:
+                if update > start_update + 1:
+                    envs.call('set_level_weights', replay.weights())
+                ended_wins = [{} for _ in range(T)]
+                next_seeds = [{} for _ in range(T)]
             for t in range(T):
                 buf_grid[t], buf_vec[t] = grid, vec
+                if safety:
+                    buf_fatal[t] = fatal
                 with torch.no_grad():
-                    action, logp, _, value = agent.act(grid.to(device), vec.to(device))
-                action = action.cpu()
-                buf_act[t], buf_logp[t], buf_val[t] = action, logp.cpu(), value.cpu()
+                    if args.recurrent:
+                        starts[t] = episode_start
+                        if t % seq == 0:
+                            mem_start[t // seq] = memory.cpu()
+                    z, memory = agent.step_features(grid.to(device), vec.to(device), memory)
+                    action, logp, _, value = agent.action_value(z)
+                    if rnd is not None:
+                        rnd_values[t] = rnd.critic(z).squeeze(-1).cpu()
+                # One device-to-host copy per step: every copy waits for the device.
+                host = torch.stack((action.to(logp.dtype), logp, value)).cpu()
+                action = host[0].long()
+                buf_act[t], buf_logp[t], buf_val[t] = action, host[1], host[2]
                 obs, reward, term, trunc, info = envs.step(action.numpy())
                 ep_ret += reward
                 reward = reward.astype(np.float32)
                 done = term | trunc
+                found = np.flatnonzero(gem_events(info, done))
+                total_gem_events += len(found)
+                if first_gem_decision is None and len(found):
+                    first_gem_decision = (update - 1) * batch + t * N + int(found[0]) + 1
+                if rnd is not None:
+                    rnd_grid[t] = torch.from_numpy(transition_grids(obs, info, done))
+                if replay is not None and done.any():
+                    for i in np.flatnonzero(done):
+                        ended_wins[t][i] = bool(info['final_info']['is_success'][i])
+                        next_seeds[t][i] = info['level_ref']['seed'][i]
                 for i in np.flatnonzero(done):
                     fi = info['final_info']
                     recent.append((ep_ret[i], bool(fi['is_success'][i]), bool(fi['has_gem'][i])))
                     recent_len.append(int(fi['step_count'][i]))
+                    if 'climb' in fi:
+                        recent_places.append((float(fi['climb'][i]), float(fi['places'][i])))
                     ep_ret[i] = 0.0
                     episodes += 1
                     if trunc[i] and not term[i]:      # time limit: bootstrap
                         fo = final_obs_at(info['final_obs'], i)
                         with torch.no_grad():
                             fg, fv = to_tensors({k: fo[k][None] for k in ('grid', 'vec')}, device)
-                            reward[i] += args.gamma * agent.value(fg, fv).item()
+                            final_memory = None if memory is None else memory[i:i + 1]
+                            final_z, _ = agent.step_features(fg, fv, final_memory)
+                            reward[i] += args.gamma * agent.critic(final_z).item()
+                if args.recurrent:
+                    episode_start = torch.as_tensor(done)
+                    memory.masked_fill_(episode_start.to(device)[:, None], 0)
                 buf_rew[t] = torch.as_tensor(reward)
                 buf_done[t] = torch.as_tensor(done, dtype=torch.float32)
                 grid, vec = to_tensors(obs, 'cpu')
+                if safety:
+                    fatal = torch.as_tensor(info['fatal'] > 0)
 
             with torch.no_grad():
-                next_value = agent.value(grid.to(device), vec.to(device)).cpu()
+                z, _ = agent.step_features(grid.to(device), vec.to(device), memory)
+                next_value = agent.critic(z).squeeze(-1).cpu()
             adv = compute_gae(buf_rew, buf_done, buf_val, next_value,
                               args.gamma, args.gae_lambda)
+            if replay is not None:
+                finished = scorer.rollout(adv.numpy(), buf_done.numpy() > 0, ended_wins, next_seeds)
+                if finished:
+                    append_jsonl(out / 'plr_episodes.jsonl',
+                                 [dict(update=update, seed=args.start_seed + i, score=round(sc, 5), won=w)
+                                  for i, sc, w in finished])
             ret = adv + buf_val
+            if rnd is not None:
+                errors = rnd.errors(rnd_grid.flatten(0, 1).to(device))
+                novelty = rnd.normalize(errors.detach().view(T, N).cpu())
+                predictor_loss = errors.mean()
+                rnd_optim.zero_grad()
+                predictor_loss.backward()
+                rnd_optim.step()
+                with torch.no_grad():
+                    next_rnd_value = rnd.critic(z).squeeze(-1).cpu()
+                intrinsic_adv = compute_gae(novelty, continuing, rnd_values, next_rnd_value,
+                                            args.rnd_gamma, args.gae_lambda)
+                intrinsic_return = (intrinsic_adv + rnd_values).flatten().to(device)
+                adv = adv + args.rnd_coef * intrinsic_adv
 
             b_grid = buf_grid.reshape(batch, *grid_shape).to(device)
             b_vec = buf_vec.reshape(batch, -1).to(device)
             b_act, b_logp = buf_act.reshape(-1).to(device), buf_logp.reshape(-1).to(device)
             b_adv, b_ret = adv.reshape(-1).to(device), ret.reshape(-1).to(device)
+            if safety:
+                b_fatal = buf_fatal.reshape(batch, 6).to(device)
+                safety_stats = [float(b_fatal.any(-1).float().mean()), 0.0, 0]
+            if args.recurrent:
+                sequence_indices = torch.arange(batch).view(T // seq, seq, N).transpose(1, 2)
+                sequence_indices = sequence_indices.reshape(-1, seq)
+                sequence_starts = starts.reshape(-1)[sequence_indices]
+                sequence_memory = mem_start.flatten(0, 1)
             for _ in range(args.epochs):
-                perm = torch.randperm(batch, device=device)
-                for s in range(0, batch, mb):
-                    idx = perm[s:s + mb]
-                    _, logp, ent, val = agent.act(b_grid[idx], b_vec[idx], b_act[idx])
+                count = batch // seq if args.recurrent else batch
+                group = mb // seq if args.recurrent else mb
+                for indices in torch.randperm(count, device='cpu' if args.recurrent else device).split(group):
+                    if args.recurrent:
+                        ordered = sequence_indices[indices].T.to(device)
+                        z = agent.sequence_features(b_grid[ordered], b_vec[ordered],
+                                                    sequence_memory[indices].to(device),
+                                                    sequence_starts[indices].T)
+                        idx = ordered.flatten()
+                        z = z.flatten(0, 1)
+                    else:
+                        idx = indices
+                        z = agent._features(b_grid[idx], b_vec[idx])
+                    _, logp, ent, val = agent.action_value(z, b_act[idx],
+                                                           detach_critic=args.detach_critic)
                     ratio = (logp - b_logp[idx]).exp()
                     a = b_adv[idx]
                     a = (a - a.mean()) / (a.std() + 1e-8)
@@ -600,9 +1024,33 @@ def train(args):
                     v_loss = 0.5 * ((val - b_ret[idx]) ** 2).mean()
                     entropy = ent.mean()
                     loss = pg + args.vf_coef * v_loss - args.ent_coef * entropy
+                    if kick_coef:
+                        with torch.no_grad():
+                            t_logp = torch.log_softmax(
+                                teacher.actor(teacher._features(b_grid[idx], b_vec[idx])), -1)
+                        s_logp = torch.log_softmax(agent.actor(z), -1)
+                        kick_kl = (t_logp.exp() * (t_logp - s_logp)).sum(-1).mean()
+                        loss = loss + kick_coef * kick_kl
+                    if safety and not warming:
+                        f = b_fatal[idx]
+                        critical = f.any(-1)
+                        if critical.any():
+                            lp = torch.log_softmax(agent.actor(z[critical]), -1)
+                            p_fatal = (lp.exp() * f[critical]).sum(-1).clamp(max=1 - 1e-6)
+                            loss = loss - args.safety_coef * torch.log1p(-p_fatal).mean()
+                            safety_stats[1] += p_fatal.mean().item()
+                            safety_stats[2] += 1
+                    if warming:
+                        val = agent.critic(z.detach()).squeeze(-1)
+                        loss = args.vf_coef * 0.5 * ((val - b_ret[idx]) ** 2).mean()
+                    if rnd is not None:
+                        intrinsic_z = z.detach() if args.detach_critic else z
+                        novelty_value = rnd.critic(intrinsic_z).squeeze(-1)
+                        intrinsic_loss = 0.5 * (novelty_value - intrinsic_return[idx]).square().mean()
+                        loss = loss + args.vf_coef * intrinsic_loss
                     optim.zero_grad()
                     loss.backward()
-                    nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm)
+                    nn.utils.clip_grad_norm_(parameters, args.max_grad_norm)
                     optim.step()
                     with torch.no_grad():
                         approx_kl = ((ratio - 1) - (logp - b_logp[idx])).mean().item()
@@ -630,6 +1078,13 @@ def train(args):
                 print(f'upd {update}/{updates} steps {steps} sps {sps:.0f} '
                       f'ret {r[:, 0].mean():.3f} win {r[:, 1].mean():.2f} gem {r[:, 2].mean():.2f} '
                       f'ent {entropy.item():.2f} kl {approx_kl:.4f}'
+                      + (f' climb {np.mean([c for c, _ in recent_places]):.2f}'
+                         f' places {np.mean([n for _, n in recent_places]):.0f}'
+                         f' gems_seen {total_gem_events}' if recent_places else '')
+                      + (f' kick {kick_coef:.3f}/{kick_kl.item():.3f}' if kick_kl is not None else '')
+                      + (f' fatal {safety_stats[0]:.3f}/{safety_stats[1] / max(1, safety_stats[2]):.3f}'
+                         if safety else '')
+                      + (' warmup' if warming else '')
                       + (f' eval {eval_train}/{eval_test}' if eval_train != '' else ''),
                       flush=True)
                 rec = dict(zip(header, row))
@@ -640,7 +1095,18 @@ def train(args):
                     lr=optim.param_groups[0]['lr'],
                     ep_len_mean=float(np.mean(recent_len)) if recent_len else None,
                     action_hist=torch.bincount(buf_act.reshape(-1), minlength=6).tolist(),
+                    train_gem_events=total_gem_events, first_gem_decision=first_gem_decision,
                     time_left_frac=float(buf_vec[:, :, 11].mean()))
+                if rnd is not None:
+                    rec.update(rnd_reward=novelty.mean().item(),
+                               rnd_error=predictor_loss.item())
+                if replay is not None:
+                    rec.update(plr=replay.stats())
+                if safety:
+                    rec.update(safety_critical=safety_stats[0],
+                               safety_p_fatal=safety_stats[1] / max(1, safety_stats[2]))
+                if isinstance(training_levels, DoorLayoutSampler):
+                    rec.update(route_starts=training_levels.route_count, total_starts=training_levels.total_count)
                 append_jsonl(out / 'metrics.jsonl', [rec])
                 write_status(update=update, env_steps=steps, sps=round(sps))
 
@@ -649,7 +1115,7 @@ def train(args):
                 ckpt_rel = save_checkpoint(update)
             if args.replay_every and update % args.replay_every == 0 and replay_n > 0:
                 if cpu_agent is None:
-                    cpu_agent = Agent(grid_shape, len(VEC_FIELDS), 6)
+                    cpu_agent = Agent(grid_shape, vec_dim, 6, **architecture)
                 t0 = time.perf_counter()
                 _record_policy_replays(agent, cpu_agent, args, update, steps, out, runs_root,
                                        replay_n, ckpt_rel)
@@ -687,6 +1153,7 @@ def train(args):
         print(json.dumps(result, indent=2))
         return result
     result = evaluate_all(agent, args, device)
+    result.update(train_gem_events=total_gem_events, first_gem_decision=first_gem_decision)
     result['train_seconds'] = train_seconds
     (out / 'eval.json').write_text(json.dumps(result, indent=2))
     write_status(state='finished')

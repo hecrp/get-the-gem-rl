@@ -32,12 +32,13 @@ def _load(level):
     return level if isinstance(level, Level) else Level.from_json(level)
 
 
-def solve(level, limit=3_000_000, k=3, guided=True, start_state=None):
+def solve(level, limit=3_000_000, k=3, guided=True, start_state=None, *, start_waypoint=0):
     """Return ``(sequence, nodes)``, or ``(None, nodes)`` if no solution found.
 
     ``level`` is a ``Level`` or a path. ``guided`` enables waypoint sub-goals
     when the level carries ``metadata.waypoints``. ``start_state`` (a snapshot
     from the same level) starts the search mid-episode instead of at spawn.
+    ``start_waypoint`` skips an already traversed prefix of the waypoint list.
     """
     level = _load(level)
     game = Game(level, max_steps=None)
@@ -45,6 +46,8 @@ def solve(level, limit=3_000_000, k=3, guided=True, start_state=None):
         game.load_state(start_state)
     waypoints = level.metadata.get('waypoints', []) if guided else []
     n_wp = len(waypoints)
+    if not 0 <= start_waypoint <= n_wp:
+        raise ValueError("start_waypoint is outside the waypoint list")
 
     def state_key(g):
         return (g.player.x, g.player.y, g.player.vy, g.player.grounded, g.has_gem)
@@ -70,8 +73,8 @@ def solve(level, limit=3_000_000, k=3, guided=True, start_state=None):
 
     start = game.save_state()
     insert = 0
-    heap = [(heuristic(game, 0), insert, start, 0, ())]
-    visited = {(state_key(game), 0)}
+    heap = [(heuristic(game, start_waypoint), insert, start, start_waypoint, ())]
+    visited = {(state_key(game), start_waypoint)}
     nodes = 0
 
     while heap:

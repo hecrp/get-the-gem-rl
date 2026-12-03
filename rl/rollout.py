@@ -28,11 +28,12 @@ from game import Level
 from game.replay import REPLAY_SCHEMA, rle_encode, simulate
 from game.replay_store import append_jsonl, append_replays, atomic_write_json, store_level
 
-from .env import BUILTIN_LEVELS, GRID_CHANNELS, VEC_FIELDS, GemEnv
+from .places import wrap_places
+from .env import BUILTIN_LEVELS, VEC_FIELDS, GemEnv, grid_shape
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_START_SEED = 1_000_000
-GRID_SHAPE = (len(GRID_CHANNELS), 21, 31)
+GRID_SHAPE = grid_shape()
 
 
 def now_iso() -> str:
@@ -55,16 +56,26 @@ class Policy:
     def env_kwargs(self) -> dict:
         c = self.config
         return dict(frame_skip=self.frame_skip,
+                    terminal_clock=c.get('terminal_clock', False),
+                    bounded_goal=c.get('bounded_goal', False),
+                    coarse_view=c.get('coarse_view', False),
                     gem_reward=float(c.get('gem_reward', 0.0)),
+                    win_reward=float(c.get('win_reward', 1.0)),
                     death_penalty=float(c.get('death_penalty', 0.0)),
                     step_penalty=float(c.get('step_penalty', 0.0)),
                     distance_shaping=float(c.get('distance_shaping', 0.0)),
+                    shaping_gamma=c['gamma'] if c.get('discounted_shaping') else None,
                     goal_vector=not c.get('no_goal_vector', False))
 
 
-def build_agent(device='cpu'):
+    def make_env(self, level):
+        return wrap_places(GemEnv(levels=level, **self.env_kwargs()), self.config)
+
+
+def build_agent(device='cpu', coarse_view=False, *, recurrent=False, compact=False):
     from .ppo import Agent
-    return Agent(GRID_SHAPE, len(VEC_FIELDS), 6).to(device)
+    return Agent(grid_shape(coarse_view), len(VEC_FIELDS), 6,
+                 recurrent=recurrent, compact=compact).to(device)
 
 
 def load_policy(path, device='cpu') -> Policy:
@@ -82,16 +93,23 @@ def load_policy(path, device='cpu') -> Policy:
         raise ValueError(f'{path}: cannot load checkpoint: {exc}') from exc
     if not isinstance(ckpt, dict) or 'model' not in ckpt:
         raise ValueError(f'{path}: not a GemEnv PPO checkpoint (no "model")')
-    agent = build_agent(device)
+    config = dict(ckpt.get('config') or {})
+    from .ppo import Agent
+    probe = Policy(None, config, str(path)).make_env(1)
+    grid = probe.observation_space['grid'].shape
+    vec = probe.observation_space['vec'].shape[0]
+    probe.close()
+    agent = Agent(grid, vec, 6, recurrent=config.get('recurrent', False),
+                  compact=config.get('compact_encoder', False)).to(device)
     try:
         agent.load_state_dict(ckpt['model'])
     except RuntimeError as exc:
         raise ValueError(
             f'{path}: checkpoint does not match the current observation layout '
-            f'(grid {GRID_SHAPE}, vec {len(VEC_FIELDS)}): {exc}') from exc
+            f'(grid {grid}, vec {vec}): {exc}') from exc
     agent.eval()
     meta = {k: ckpt[k] for k in ('update', 'env_steps') if k in ckpt}
-    return Policy(agent, dict(ckpt.get('config') or {}), str(path), meta)
+    return Policy(agent, config, str(path), meta)
 
 
 # -- level references ------------------------------------------------------------
@@ -111,7 +129,7 @@ def builtin_ref(n: int) -> dict:
 
 
 def preset_refs(preset: str, start_seed: int, num: int) -> list[dict]:
-    from pcg import PRESETS, pcg_ref
+    from pcg import ALL_PRESETS as PRESETS, pcg_ref
     if preset not in PRESETS:
         raise ValueError(f'preset: expected one of {", ".join(PRESETS)}')
     return [pcg_ref(s, PRESETS[preset], preset) for s in range(start_seed, start_seed + num)]
@@ -124,6 +142,12 @@ def resolve_ref(ref: dict) -> Level:
     if kind == 'pcg':
         from pcg import GenConfig, generate_level
         return generate_level(ref['seed'], GenConfig(**ref['config']))
+    if kind == 'pcg_v2':
+        from pcg import resolve_ref_v2
+        return resolve_ref_v2(ref)
+    if kind == 'pcg_rooms':
+        from pcg import resolve_ref_rooms
+        return resolve_ref_rooms(ref)
     raise ValueError(f'level_ref: cannot resolve {ref!r}')
 
 
@@ -178,11 +202,12 @@ def run_episodes(policy: Policy, refs: list[dict], *, greedy: bool, seed: int = 
     n_envs = max(1, min(n_envs, len(refs)))
     gen = torch.Generator(device='cpu')
     gen.manual_seed(seed)
-    envs = [GemEnv(levels=levels[0], **policy.env_kwargs()) for _ in range(n_envs)]
+    envs = [policy.make_env(levels[0]) for _ in range(n_envs)]
     slots: list[dict | None] = [None] * n_envs
     obs: list[dict | None] = [None] * n_envs
     nxt = 0
     out: list[Episode | None] = [None] * len(refs)
+    memory = policy.agent.initial_memory(n_envs)
 
     def start(slot):
         nonlocal nxt
@@ -194,6 +219,8 @@ def run_episodes(policy: Policy, refs: list[dict], *, greedy: bool, seed: int = 
         o, _ = envs[slot].reset(seed=seed + i, options={'level': levels[i]})
         obs[slot] = o
         slots[slot] = {'i': i, 'actions': [], 'ret': 0.0}
+        if memory is not None:
+            memory[slot].zero_()
 
     for s in range(n_envs):
         start(s)
@@ -202,7 +229,10 @@ def run_episodes(policy: Policy, refs: list[dict], *, greedy: bool, seed: int = 
         active = [s for s in range(n_envs) if slots[s] is not None]
         grid = torch.as_tensor(np.stack([obs[s]['grid'] for s in active]), device=device)
         vec = torch.as_tensor(np.stack([obs[s]['vec'] for s in active]), device=device)
-        logits = agent.actor(agent._features(grid, vec))
+        z, next_memory = agent.step_features(grid, vec, None if memory is None else memory[active])
+        if memory is not None:
+            memory[active] = next_memory
+        logits = agent.actor(z)
         if greedy:
             acts = logits.argmax(-1).cpu()
         else:
@@ -215,7 +245,7 @@ def run_episodes(policy: Policy, refs: list[dict], *, greedy: bool, seed: int = 
             st['ret'] += float(r)
             obs[s] = o
             if term or trunc:
-                g = envs[s].game
+                g = envs[s].unwrapped.game
                 i = st['i']
                 out[i] = Episode(i, refs[i], levels[i], st['actions'], st['ret'], info,
                                  g.max_steps, g.is_won, g.is_dead, g.is_timeout,
@@ -258,11 +288,11 @@ def play(policy: Policy, refs: list[dict], *, greedy: bool, seed: int = 0,
     return [ep for chunk in chunks for ep in chunk]
 
 
-def verify(ep: Episode, frame_skip: int):
+def verify(ep: Episode, frame_skip: int, *, record=False):
     """Re-simulate with ``game.replay`` and compare with what ``GemEnv`` saw.
     Returns the trajectory summary; raises ``AssertionError`` on mismatch."""
     traj = simulate(ep.level, rle_encode(ep.actions), frame_skip=frame_skip,
-                    max_steps=ep.max_steps, record=False)
+                    max_steps=ep.max_steps, record=record)
     expected = (ep.won, ep.dead, ep.timeout, ep.info['step_count'], ep.final_state)
     got = (traj.result == 'won', traj.result == 'dead', traj.result == 'timeout',
            traj.engine_steps, traj.final_state)
@@ -284,6 +314,8 @@ def source_of(policy: Policy, run_dir: Path, kind: str | None = None) -> dict:
     if kind is None:
         kind = 'checkpoint' if rel.startswith('ckpt') else 'final'
     src = {'kind': kind, 'ckpt': rel}
+    if policy.config.get('bounded_goal'):
+        src['bounded_goal'] = True
     if 'update' in policy.meta:
         src['update'] = int(policy.meta['update'])
     if 'env_steps' in policy.meta:
@@ -429,6 +461,8 @@ def parse_args(argv=None):
     ap.add_argument('--start-seed', type=int, default=TEST_START_SEED)
     ap.add_argument('--num', type=int, default=None,
                     help='episodes (preset: seeds start..start+num-1; levels: cycles the list)')
+    ap.add_argument('--bounded-goal', action='store_true',
+                    help='enable bounded goal offsets when evaluating an existing checkpoint')
     pol = ap.add_mutually_exclusive_group()
     pol.add_argument('--greedy', action='store_true', help='argmax actions (default)')
     pol.add_argument('--sampled', action='store_true', help='sample from the policy')
@@ -487,6 +521,8 @@ def main(argv=None) -> int:
         ckpt = ckpt if ckpt.is_absolute() else run_dir / ckpt
         policy = load_policy(ckpt, args.device)
         config = policy.config or json.loads((run_dir / 'config.json').read_text())
+        if args.bounded_goal:
+            config['bounded_goal'] = True
         policy.config = config
         refs = refs_from_args(args, config)
         greedy = not args.sampled

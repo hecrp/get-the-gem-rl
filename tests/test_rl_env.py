@@ -36,6 +36,7 @@ def solution_actions(n):
 
 @pytest.mark.parametrize('kwargs', [
     dict(levels=1),
+    dict(levels=4, coarse_view=True),
     dict(levels=[4, 5, 6], frame_skip=1),
     dict(levels=7, obs_mode='pixels'),
     dict(levels=1, obs_mode='pixels', view='full_small'),
@@ -62,6 +63,7 @@ def test_spaces_shapes():
 @pytest.mark.parametrize('kwargs', [
     dict(obs_mode='voxels'), dict(grid_size=(30, 21)), dict(grid_size=(31, 0)),
     dict(frame_skip=0), dict(view='side'), dict(render_mode='human'),
+    dict(coarse_view=True, obs_mode='pixels'),
 ])
 def test_rejects_bad_arguments(kwargs):
     with pytest.raises(ValueError):
@@ -146,14 +148,16 @@ def test_death_and_penalties():
     assert total == pytest.approx(-1.0 - 101 * 0.001)
 
 
-def test_timeout_is_truncation():
+@pytest.mark.parametrize('terminal_clock', [False, True])
+def test_in_game_timeout_boundary(terminal_clock):
     # Level 4, RIGHT only: walks into the wall carrying the gem until timeout.
-    env = GemEnv(levels=4, max_steps=100, frame_skip=7)
+    env = GemEnv(levels=4, max_steps=100, frame_skip=7, terminal_clock=terminal_clock)
     env.reset(seed=0)
     terminated = truncated = False
     while not (terminated or truncated):
         _, reward, terminated, truncated, info = env.step(Action.RIGHT)
-    assert truncated and not terminated and reward == 0.0
+    assert (terminated, truncated) == (terminal_clock, not terminal_clock)
+    assert reward == 0.0
     assert info['step_count'] == 100 and info['has_gem']
 
 
@@ -162,6 +166,27 @@ def test_gem_reward_not_paid_on_gem_only_levels():
     env.reset(seed=0)
     total = sum(env.step(a)[1] for a in solution_actions(1))
     assert total == 1.0
+
+
+@pytest.mark.parametrize('number,limit,end', [(1, 1800, 'won'), (7, 1800, 'dead'),
+                                            (4, 9, 'timeout')])
+def test_discounted_shaping_boundary(number, limit, end):
+    gamma = 0.97
+    c = 0.4
+    kwargs = dict(levels=number, max_steps=limit, frame_skip=4, gem_reward=0.5)
+    env = GemEnv(**kwargs, distance_shaping=c, shaping_gamma=gamma)
+    plain = GemEnv(**kwargs)
+    env.reset()
+    plain.reset()
+    initial = env.potential()
+    difference, discount = 0.0, 1.0
+    while not env.game.is_done:
+        _, reward, term, trunc, _ = env.step(Action.RIGHT)
+        difference += discount * (reward - plain.step(Action.RIGHT)[1])
+        discount *= gamma
+    assert getattr(env.game, 'is_' + end)
+    final = env.potential() if trunc else 0.0
+    assert difference == pytest.approx(c * (discount * final - initial))
 
 
 # -- level sampling and determinism -----------------------------------------
@@ -189,6 +214,31 @@ def test_options_level_overrides_sampling():
     assert env.level.height == 480
     env.reset(seed=0)
     assert env.level.height == 160
+
+
+def test_curriculum_starts_are_grounded_safe_and_training_only():
+    level = LevelDistribution(PRESETS['large'], 0, 1).get(0)
+    env = GemEnv(levels=level)
+    regular = GemEnv(levels=level)
+    env.set_curriculum_progress(0.)
+    near = level.metadata['waypoints'][:-1][-2:]
+    starts = set()
+    for seed in range(24):
+        env.reset(seed=seed)
+        p = env.game.player
+        starts.add((p.x, p.y))
+        assert p.grounded and not env.game.has_gem and env.game.step_count == 0
+        assert not any(overlaps(p, r) for r in (*level.platforms, *level.hazards, level.gem))
+        if (p.x, p.y) != level.player_spawn:
+            assert any(p.y + p.h == row * TILE_SIZE and
+                       p.x + p.w / 2 == (first + last + 1) * TILE_SIZE / 2
+                       for row, first, last in near)
+        regular.reset(seed=seed)
+        assert (regular.game.player.x, regular.game.player.y) == level.player_spawn
+    assert level.player_spawn in starts and len(starts) > 1
+    env.set_curriculum_progress(None)
+    env.reset(seed=0)
+    assert (env.game.player.x, env.game.player.y) == level.player_spawn
 
 
 def test_same_seed_same_trajectory():
@@ -219,19 +269,19 @@ def test_sync_vector_env_autoresets():
 
 # -- observation content -----------------------------------------------------
 
-def brute_force_grid(env):
+def brute_force_grid(env, cell_size=TILE_SIZE):
     """Independent per-cell rasterisation of the crop, straight from the engine."""
     cols, rows = env.grid_size
     level, game = env.level, env.game
     p = game.player
-    pc = int((p.x + p.w / 2) // TILE_SIZE)
-    pr = int((p.y + p.h / 2) // TILE_SIZE)
-    wcols, wrows = level.width // TILE_SIZE, level.height // TILE_SIZE
+    pc = int((p.x + p.w / 2) // cell_size)
+    pr = int((p.y + p.h / 2) // cell_size)
+    wcols, wrows = level.width // cell_size, level.height // cell_size
     grid = np.zeros((len(GRID_CHANNELS), rows, cols), np.uint8)
     for i in range(rows):
         for j in range(cols):
             wr, wc = pr - rows // 2 + i, pc - cols // 2 + j
-            cell = Rect(wc * TILE_SIZE, wr * TILE_SIZE, TILE_SIZE, TILE_SIZE)
+            cell = Rect(wc * cell_size, wr * cell_size, cell_size, cell_size)
             inside = 0 <= wr < wrows and 0 <= wc < wcols
             grid[OUTSIDE, i, j] = not inside
             grid[SOLID, i, j] = (not 0 <= wc < wcols     # side walls, any height
@@ -240,6 +290,22 @@ def brute_force_grid(env):
             grid[GEM, i, j] = not game.has_gem and overlaps(cell, level.gem)
             grid[DOOR, i, j] = level.exit is not None and overlaps(cell, level.exit)
     return grid
+
+
+def test_both_views_match_geometry_through_pickup_and_reset():
+    env = GemEnv(levels=4, coarse_view=True, frame_skip=4)
+    obs, _ = env.reset()
+    assert obs['grid'].shape == (10, 21, 31)
+    for _ in range(32):
+        np.testing.assert_array_equal(obs['grid'][:5], brute_force_grid(env))
+        np.testing.assert_array_equal(obs['grid'][5:], brute_force_grid(env, 32))
+        obs, *_ = env.step(Action.RIGHT)
+    assert env.game.has_gem and not obs['grid'][5 + GEM].any()
+    obs, _ = env.reset()
+    assert obs['grid'][5 + GEM].any()
+    for y in (-160., 248.):
+        env.game.player.y = y
+        np.testing.assert_array_equal(env._grid()[5:], brute_force_grid(env, 32))
 
 
 @pytest.mark.parametrize('levels', [3, 7, 9, LevelDistribution(PRESETS['wide'], 0, 3)])
@@ -331,3 +397,15 @@ def test_potential_at_gem_pickup_only_rises_a_little():
     # 2 * hypot((6 + 4) / 240, (8 + 4) / 160) ~= 0.17 screens.
     jump = phis[-1][1] - phis[-2][1]
     assert 0 <= jump <= 2 * math.hypot(10 / 240, 12 / 160)
+
+
+def test_bounded_goal_preserves_bearing_and_nearby_offsets():
+    source = LevelDistribution(PRESETS['large'], 7_000_000, 1)
+    env = GemEnv(levels=source)
+    raw = env.reset(seed=1)[0]['vec']
+    bounded = GemEnv(levels=env.level, bounded_goal=True).reset(seed=1)[0]['vec']
+    assert max(abs(raw[7:9])) > 1
+    assert max(abs(raw[9:11])) < 1
+    np.testing.assert_allclose(bounded[7:9], raw[7:9] / max(abs(raw[7:9])))
+    np.testing.assert_array_equal(bounded[:7], raw[:7])
+    np.testing.assert_array_equal(bounded[9:], raw[9:])

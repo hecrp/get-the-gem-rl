@@ -13,3 +13,6 @@ runs/
 # (docs/ is public documentation and is tracked.)
 spec/
 PROGRESS.md
+
+# Claude Code app config (machine-specific paths)
+.claude/

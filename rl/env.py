@@ -3,6 +3,8 @@
 This is the RL layer the engine was designed for: rewards, observations,
 frame skipping and level sampling all live here, and ``game/`` and ``pcg/``
 are used unchanged. ``terminated = won or dead``; ``truncated = timeout``.
+With ``respawn="room"`` a death in a room-chain level (``pcg.rooms``) is not
+terminal: the player is put back at the entry of the room it died in.
 """
 from __future__ import annotations
 
@@ -15,7 +17,10 @@ import numpy as np
 from gymnasium import spaces
 
 from game import Game, Level
+from game.collision import overlaps
+from game.entities import Rect
 from game.constants import FROM_LEVEL, SCREEN_HEIGHT, SCREEN_WIDTH, TILE_SIZE
+from game.game import _probe_grounded
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILTIN_LEVELS = tuple(ROOT / 'levels' / f'level_{i:03d}.json' for i in range(1, 10))
@@ -23,6 +28,12 @@ BUILTIN_LEVELS = tuple(ROOT / 'levels' / f'level_{i:03d}.json' for i in range(1,
 # Grid observation channels.
 SOLID, HAZARD, GEM, DOOR, OUTSIDE = range(5)
 GRID_CHANNELS = ('solid', 'hazard', 'gem', 'door', 'outside')
+COARSE_CELL_SIZE = 4 * TILE_SIZE
+
+
+def grid_shape(coarse_view=False, size=(31, 21)):
+    return len(GRID_CHANNELS) * (2 if coarse_view else 1), size[1], size[0]
+
 
 # Vector observation layout (all float32).
 VEC_FIELDS = (
@@ -145,39 +156,71 @@ def level_ref(hint, level: Level) -> dict:
     return {'kind': 'custom', 'hash': digest}
 
 
-def _rasterize(level: Level, pad_x: int, pad_y: int) -> np.ndarray:
+def room_of(level: Level, x: float, y: float) -> int | None:
+    """Index of the room (``metadata["rooms"]`` of a ``pcg.rooms`` level) that
+    contains the point ``(x, y)`` in px, else the nearest one; None if the
+    level has no rooms."""
+    meta = level._metadata
+    if (meta.get('generator') or {}).get('kind') != 'pcg_rooms':
+        return None                     # v2 levels have an unrelated "rooms" entry
+    rooms = meta['rooms']
+    best, best_d = 0, math.inf
+    for i, room in enumerate(rooms):
+        c0, r0, w, h = room['box']
+        x0, y0, x1, y1 = c0 * TILE_SIZE, r0 * TILE_SIZE, (c0 + w) * TILE_SIZE, (r0 + h) * TILE_SIZE
+        if x0 <= x < x1 and y0 <= y < y1:
+            return i
+        d = math.hypot(x - min(max(x, x0), x1), y - min(max(y, y0), y1))
+        if d < best_d:
+            best, best_d = i, d
+    return best
+
+
+def respawn_in_room(game: Game) -> bool:
+    """Checkpoint rule of room-chain levels: put a dead player back, alive and
+    at rest, at the entry of the room it died in. The clock, the gem and the
+    exit keep their state. False (nothing changed) if the level has no rooms."""
+    p = game.player
+    i = room_of(game.level, p.x + p.w / 2, p.y + p.h / 2)
+    if i is None:
+        return False
+    x, feet = game.level._metadata['rooms'][i]['entry']
+    p.x, p.y, p.vx, p.vy, p.alive = float(x), float(feet - p.h), 0.0, 0.0, True
+    p.grounded = _probe_grounded(p, game.level)
+    return True
+
+
+def _rasterize(level: Level, pad_x: int, pad_y: int, cell_size: int) -> np.ndarray:
     """Static tile channels of ``level`` with a ``pad`` border, shape (C, H, W).
 
     A tile is marked when a rectangle overlaps it with positive area (strict
     AABB, matching the engine). Outside the world: sides are solid, the top is
     open, the bottom is a fall; all three carry the ``outside`` channel.
     """
-    cols, rows = level.width // TILE_SIZE, level.height // TILE_SIZE
+    cols, rows = math.ceil(level.width / cell_size), math.ceil(level.height / cell_size)
     grid = np.zeros((len(GRID_CHANNELS), rows + 2 * pad_y, cols + 2 * pad_x), np.uint8)
 
     def fill(channel, rects):
         for r in rects:
-            c0 = int(math.floor(r.x / TILE_SIZE))
-            c1 = int(math.ceil((r.x + r.w) / TILE_SIZE))
-            r0 = int(math.floor(r.y / TILE_SIZE))
-            r1 = int(math.ceil((r.y + r.h) / TILE_SIZE))
+            c0 = math.floor(r.x / cell_size)
+            c1 = math.ceil((r.x + r.w) / cell_size)
+            r0 = math.floor(r.y / cell_size)
+            r1 = math.ceil((r.y + r.h) / cell_size)
             grid[channel, pad_y + r0:pad_y + r1, pad_x + c0:pad_x + c1] = 1
 
     fill(SOLID, level.platforms)
     fill(HAZARD, level.hazards)
+    fill(GEM, (level.gem,))
     if level.exit is not None:
         fill(DOOR, (level.exit,))
     grid[OUTSIDE] = 1
-    grid[OUTSIDE, pad_y:pad_y + rows, pad_x:pad_x + cols] = 0
+    # A coarse cell straddling a world edge includes outside space.
+    right = pad_x + level.width // cell_size
+    bottom = pad_y + level.height // cell_size
+    grid[OUTSIDE, pad_y:bottom, pad_x:right] = 0
     grid[SOLID, :, :pad_x] = 1
-    grid[SOLID, :, pad_x + cols:] = 1
+    grid[SOLID, :, right:] = 1
     return grid
-
-
-def _gem_cells(level: Level):
-    g = level.gem
-    return (int(g.y // TILE_SIZE), int(math.ceil((g.y + g.h) / TILE_SIZE)),
-            int(g.x // TILE_SIZE), int(math.ceil((g.x + g.w) / TILE_SIZE)))
 
 
 class GemEnv(gym.Env):
@@ -198,6 +241,9 @@ class GemEnv(gym.Env):
     grid_size:
         ``(cols, rows)`` of the grid crop, both odd so the player is centred.
         The default (31, 21) is slightly more than one screen.
+    coarse_view:
+        Append five more grid channels. Each cell covers a world-aligned
+        block of 4 × 4 tiles, marked if any tile contains that feature.
     view:
         Pixel view for ``obs_mode="pixels"``: ``"follow"`` (240x160 window on
         the player, partial) or ``"full_small"`` (whole world on a 480x320
@@ -205,6 +251,9 @@ class GemEnv(gym.Env):
     goal_vector:
         If False, the gem/door offsets in ``vec`` are zeroed: the agent must
         find them by looking. The vector keeps its shape.
+    bounded_goal:
+        Scale gem and door offsets independently in screen coordinates so each
+        pair lies in [-1, 1] while preserving its direction.
     frame_skip:
         Engine steps per ``env.step`` (the action is held). Rewards are summed
         and the repeat stops at a terminal step.
@@ -214,13 +263,22 @@ class GemEnv(gym.Env):
         pickup *is* the win), ``- death_penalty`` on death, ``- step_penalty``
         per engine step. Default: sparse, +1 for winning only.
     distance_shaping:
-        Coefficient of a potential-based shaping term (Ng, Harada & Russell,
-        1999) added to every ``env.step``: ``c * (phi(s') - phi(s))`` with
-        ``phi = -(remaining straight-line route length in screens)``: player ->
-        gem -> door before the pickup, player -> door after it (player -> gem
-        in ``gem`` levels). It telescopes over an episode, so it rewards
-        progress without changing which policies are optimal; straight lines
-        ignore walls, so it can still mislead around obstacles. 0 disables it.
+        Scale of the shaping reward per decision. The potential is the
+        negative remaining straight-line distance via the gem to the goal,
+        measured in screens. Zero disables shaping.
+    shaping_gamma:
+        None preserves the original distance difference. A discount in [0, 1]
+        uses gamma * phi(next) - phi(current), with zero next potential on
+        termination. Truncations keep the final observation's potential.
+    terminal_clock:
+        Report expiry of the engine clock as termination. The default reports
+        truncation for compatibility with previous experiments.
+    respawn:
+        None (a death ends the episode) or ``"room"``: in room-chain levels a
+        death costs ``death_penalty`` and puts the player back at the entry
+        of its room (``respawn_in_room``) against the same clock;
+        ``info["respawned"]`` marks that step. Levels without rooms are
+        unaffected.
     max_steps:
         Engine-step limit, as in ``Game`` (default: the level's own, else 1800).
     """
@@ -231,10 +289,12 @@ class GemEnv(gym.Env):
                  view='follow', goal_vector=True, frame_skip=4,
                  win_reward=1.0, gem_reward=0.0, death_penalty=0.0,
                  step_penalty=0.0, distance_shaping=0.0, max_steps=FROM_LEVEL,
-                 render_mode=None,
-                 level_cache_size=64):
+                 shaping_gamma=None, coarse_view=False, bounded_goal=False, render_mode=None,
+                 level_cache_size=64, terminal_clock=False, respawn=None):
         if obs_mode not in ('grid', 'pixels'):
             raise ValueError("obs_mode: expected 'grid' or 'pixels'")
+        if coarse_view and obs_mode != 'grid':
+            raise ValueError("coarse_view requires grid observations")
         cols, rows = grid_size
         if cols < 1 or rows < 1 or cols % 2 == 0 or rows % 2 == 0:
             raise ValueError('grid_size: expected two positive odd integers')
@@ -244,11 +304,16 @@ class GemEnv(gym.Env):
             raise ValueError("render_mode: expected None or 'rgb_array'")
         if view not in ('follow', 'full_small'):
             raise ValueError("view: expected 'follow' or 'full_small'")
+        if respawn not in (None, 'room'):
+            raise ValueError("respawn: expected None or 'room'")
 
+        self._levels = levels
         self._sample_level = _level_source(levels)
         self.obs_mode = obs_mode
         self.grid_size = (cols, rows)
+        self._cell_sizes = (TILE_SIZE, COARSE_CELL_SIZE) if coarse_view else (TILE_SIZE,)
         self.view = view
+        self.bounded_goal = bounded_goal
         self.goal_vector = goal_vector
         self.frame_skip = frame_skip
         self.win_reward = float(win_reward)
@@ -256,20 +321,26 @@ class GemEnv(gym.Env):
         self.death_penalty = float(death_penalty)
         self.step_penalty = float(step_penalty)
         self.distance_shaping = float(distance_shaping)
+        if shaping_gamma is not None and not 0 <= shaping_gamma <= 1:
+            raise ValueError('shaping_gamma must be None or in [0, 1]')
+        self.shaping_gamma = shaping_gamma
         self.render_mode = render_mode
         self._max_steps = max_steps
+        self.terminal_clock = terminal_clock
+        self.respawn = respawn
         self._pad = (cols // 2, rows // 2)
-        self._grids: OrderedDict[int, tuple[Level, np.ndarray]] = OrderedDict()
+        self._grids: OrderedDict[int, tuple[Level, tuple[np.ndarray, ...]]] = OrderedDict()
         self._grid_cache_size = level_cache_size
         self._refs: OrderedDict[int, tuple[Level, dict]] = OrderedDict()
         self._level_ref: dict | None = None
         self._obs_renderer = None
         self._human_renderer = None
         self.game: Game | None = None
+        self._curriculum_progress = None
 
         vec_space = spaces.Box(-MAX_SCREENS, MAX_SCREENS, (len(VEC_FIELDS),), np.float32)
         if obs_mode == 'grid':
-            image = spaces.Box(0, 1, (len(GRID_CHANNELS), rows, cols), np.uint8)
+            image = spaces.Box(0, 1, grid_shape(coarse_view, self.grid_size), np.uint8)
             self.observation_space = spaces.Dict({'grid': image, 'vec': vec_space})
         else:
             image = spaces.Box(0, 255, (SCREEN_HEIGHT, SCREEN_WIDTH, 3), np.uint8)
@@ -278,17 +349,17 @@ class GemEnv(gym.Env):
 
     # -- level bookkeeping -------------------------------------------------
 
-    def _static_grid(self, level: Level) -> np.ndarray:
+    def _static_grids(self, level: Level) -> tuple[np.ndarray, ...]:
         key = id(level)
         hit = self._grids.get(key)
         if hit is not None and hit[0] is level:
             self._grids.move_to_end(key)
             return hit[1]
-        grid = _rasterize(level, *self._pad)
-        self._grids[key] = (level, grid)
+        grids = tuple(_rasterize(level, *self._pad, size) for size in self._cell_sizes)
+        self._grids[key] = (level, grids)
         if len(self._grids) > self._grid_cache_size:
             self._grids.popitem(last=False)
-        return grid
+        return grids
 
     def _ref_for(self, level: Level, hint) -> dict:
         """``level_ref`` with a per-``Level`` cache (hashing is not free)."""
@@ -318,6 +389,45 @@ class GemEnv(gym.Env):
 
     # -- gymnasium API -----------------------------------------------------
 
+    def set_level_weights(self, weights):
+        """Sampling weights for a level source that takes them (``rl.plr``);
+        a no-op for any other source."""
+        if hasattr(self._levels, 'set_weights'):
+            self._levels.set_weights(weights)
+
+    def set_curriculum_progress(self, progress):
+        """Schedule future training resets. None uses the standard spawn."""
+        if progress is not None and not 0 <= progress <= 1:
+            raise ValueError('curriculum progress must be in [0, 1]')
+        self._curriculum_progress = progress
+
+    def _curriculum_start(self):
+        level = self.level
+        if not level._metadata.get('generator'):
+            return
+        # Exclude the gem ledge. Start with the last two approach ledges,
+        # then expand the eligible suffix to the whole outward route.
+        route = level._metadata.get('waypoints', ())[:-1]
+        if not route or self.np_random.random() < 0.5:
+            return
+        span = min(len(route), 2 + math.ceil(self._curriculum_progress * len(route)))
+        p = self.game.player
+        for index in self.np_random.permutation(span):
+            row, first, last = route[-1 - int(index)]
+            x = (first + last + 1) * TILE_SIZE / 2 - p.w / 2
+            y = row * TILE_SIZE - p.h
+            rect = Rect(x, y, p.w, p.h)
+            if not (0 <= x <= level.width - p.w and 0 <= y <= level.height - p.h):
+                continue
+            if not any(s.y == y + p.h and x < s.x + s.w and x + p.w > s.x
+                       for s in level.platforms):
+                continue
+            if overlaps(rect, level.gem) or any(overlaps(rect, obstacle)
+                                                for obstacle in (*level.platforms, *level.hazards)):
+                continue
+            p.x, p.y, p.grounded = x, y, True
+            return
+
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
         options = options or {}
@@ -331,8 +441,9 @@ class GemEnv(gym.Env):
             self.game = Game(level, seed=seed, max_steps=self._max_steps)
         else:
             self.game.reset(seed=seed, level=level)
-        self._static = self._static_grid(level)
-        self._gem_rows_cols = _gem_cells(level)
+        if self._curriculum_progress is not None:
+            self._curriculum_start()
+        self._static = self._static_grids(level)
         self._had_gem = False
         return self._observation(), self._info(gem_event=False)
 
@@ -360,12 +471,19 @@ class GemEnv(gym.Env):
             reward += self.win_reward
         elif result.dead:
             reward -= self.death_penalty
+        respawned = bool(result.dead and self.respawn == 'room' and respawn_in_room(game))
+        dead = result.dead and not respawned
+        terminated = result.won or dead or (result.timeout and self.terminal_clock)
         if self.distance_shaping:
-            reward += self.distance_shaping * (self.potential() - phi_before)
+            if self.shaping_gamma is None:
+                next_term = self.potential()
+            else:
+                next_term = 0.0 if terminated else self.shaping_gamma * self.potential()
+            reward += self.distance_shaping * (next_term - phi_before)
         info = self._info(gem_event=gem_event)
         info['engine_steps'] = engine_steps
-        return (self._observation(), reward, result.won or result.dead,
-                result.timeout, info)
+        info['respawned'] = respawned
+        return self._observation(), reward, terminated, result.timeout and not terminated, info
 
     def potential(self) -> float:
         """Minus the straight-line length, in screens, of the route still to
@@ -415,16 +533,22 @@ class GemEnv(gym.Env):
         return p.x + p.w / 2, p.y + p.h / 2
 
     def _grid(self) -> np.ndarray:
+        centre = self._player_centre()
+        local = self._crop(self._static[0], TILE_SIZE, *centre)
+        if len(self._static) == 1:
+            return local
+        coarse = self._crop(self._static[1], COARSE_CELL_SIZE, *centre)
+        return np.concatenate((local, coarse))
+
+    def _crop(self, static, cell_size, px, py):
         cols, rows = self.grid_size
         pad_x, pad_y = self._pad
-        px, py = self._player_centre()
         # (pr, pc): the world tile under the player centre. The static grid is
         # padded by (pad_y, pad_x), so a crop centred on that tile starts at
         # padded row pr and padded column pc; world tile (wr, wc) lands at crop
         # (wr + pad_y - pr, wc + pad_x - pc).
-        pc = int(px // TILE_SIZE)
-        pr = int(py // TILE_SIZE)
-        static = self._static
+        pc = int(px // cell_size)
+        pr = int(py // cell_size)
         height = static.shape[1]
         if 0 <= pr and pr + rows <= height:
             crop = static[:, pr:pr + rows, pc:pc + cols].copy()
@@ -433,19 +557,15 @@ class GemEnv(gym.Env):
             # padding are open and outside.
             crop = np.zeros((len(GRID_CHANNELS), rows, cols), np.uint8)
             crop[OUTSIDE] = 1
-            world_cols = self.level.width // TILE_SIZE
+            world_cols = self.level.width // cell_size
             left, right = pad_x - pc, pad_x - pc + world_cols
             crop[SOLID, :, :max(left, 0)] = 1         # the side walls extend
             crop[SOLID, :, max(right, 0):] = 1        # at every height
             lo, hi = max(pr, 0), min(pr + rows, height)
             if lo < hi:
                 crop[:, lo - pr:hi - pr] = static[:, lo:hi, pc:pc + cols]
-        if not self.game.has_gem:
-            r0, r1, c0, c1 = self._gem_rows_cols
-            r0, r1 = max(r0 + pad_y - pr, 0), min(r1 + pad_y - pr, rows)
-            c0, c1 = max(c0 + pad_x - pc, 0), min(c1 + pad_x - pc, cols)
-            if r0 < r1 and c0 < c1:
-                crop[GEM, r0:r1, c0:c1] = 1
+        if self.game.has_gem:
+            crop[GEM].fill(0)
         return crop
 
     def _pixels(self) -> np.ndarray:
@@ -476,6 +596,9 @@ class GemEnv(gym.Env):
         if e is not None:
             vec[9] = (e.x + e.w / 2 - px) / SCREEN_WIDTH
             vec[10] = (e.y + e.h / 2 - py) / SCREEN_HEIGHT
+        if self.bounded_goal:
+            for offset in (vec[7:9], vec[9:11]):
+                offset /= max(1.0, abs(offset[0]), abs(offset[1]))
         if not self.goal_vector:
             vec[GOAL_FIELDS] = 0.0
         if game.max_steps is not None:
@@ -495,4 +618,5 @@ class GemEnv(gym.Env):
             'gem_collected_event': gem_event,
             'is_success': game.is_won,
             'level_ref': _copy_ref(self._level_ref),
+            'respawned': False,
         }

@@ -1,0 +1,60 @@
+"""Fatal-action labels from the simulator and the PPO safety loss."""
+import json
+import os
+
+os.environ["SDL_VIDEODRIVER"] = "dummy"
+
+import argparse
+
+import numpy as np
+import pytest
+
+from game import Game
+from rl.safety import SafetyLabels, danger_within_reach, safe_actions
+
+torch = pytest.importorskip("torch")
+
+
+def _level_with_spikes():
+    from rl.env import _load_level
+    for n in range(1, 7):
+        level = _load_level(n)
+        if level.hazards:
+            return level
+    pytest.skip('no built-in level with hazards')
+
+
+def test_falling_onto_spikes_marks_the_actions_that_cannot_escape():
+    level = _level_with_spikes()
+    h = level.hazards[0]
+    sim = Game(level, max_steps=None)
+    # Just above the middle of the spikes, falling fast: every action lands on them.
+    doomed = (h.x + h.w / 2 - 6, h.y - 17, 0.0, 4.0, False)
+    assert safe_actions(sim, doomed, horizon=4, frame_skip=4) == []
+    game = Game(level)
+    game.player.x, game.player.y = h.x, h.y - 40
+    assert danger_within_reach(game, 6, 4)
+
+
+def test_wrapper_labels_every_step_and_ppo_trains_with_the_loss(tmp_path, monkeypatch):
+    from rl import ppo
+    from rl.env import GemEnv
+    env = SafetyLabels(GemEnv(levels=[_level_with_spikes()]), horizon=4)
+    _, info = env.reset(seed=0)
+    assert info['fatal'].shape == (6,) and info['fatal'].dtype == np.uint8
+    for _ in range(50):
+        *_, term, trunc, info = env.step(env.action_space.sample())
+        assert 'fatal' in info and not info['fatal'].all()
+        if term or trunc:
+            break
+    monkeypatch.setattr(ppo, 'ROOT', tmp_path)
+    args = ppo.parse_args(['--preset', 'tiny', '--num-levels', '4', '--eval-levels', '2',
+                           '--safety-coef', '1', '--safety-horizon', '4', '--recurrent',
+                           '--total-steps', '256', '--num-envs', '4', '--num-steps', '32',
+                           '--minibatches', '2', '--epochs', '1', '--eval-every', '0',
+                           '--eval-episodes', '2', '--eval-envs', '2', '--log-every', '1',
+                           '--device', 'cpu', '--threads', '1', '--env-workers', '2', '--name', 's'])
+    ppo.train(args)
+    rows = [json.loads(x) for x in (tmp_path / 'runs' / 's' / 'metrics.jsonl').read_text().splitlines()]
+    assert all('safety_critical' in r for r in rows)
+
