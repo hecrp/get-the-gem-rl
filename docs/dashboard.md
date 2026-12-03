@@ -88,6 +88,7 @@ Header: `#0412`, run, result with icon (`✔ victoria`, `✘ pinchos`, `✘ vac�
 - **Replays**: a filterable, paginated gallery with first/last-frame thumbnails; **Send to wall** for one replay or a selection.
 - **Levels**: the nine built-in levels with their solutions, a generator explorer (preset, seed, previous/next, advanced config) and an expressive-range scatter over N seeds.
 - **Operate**: forms to train, record replays and sweep (every flag of the whitelist, with ranges), the job queue and logs.
+- **Research** (`#/research`, key 6): agents evaluated on fixed map panels, compared with a baseline and a ceiling. Per panel and preset: headline tiles (baseline, best trained network, ceiling, share of the gap closed), win rates with Wilson intervals, the paired difference against the baseline (maps won only by each side, sign test), win rate per round for agent series such as DAgger arms, how episodes end, win rate per map layout, DAgger diagnostics and a full table. Partial evaluations are marked and refresh every 20 s. The page reads `runs/research.json`; its format is documented in `dashboard/research.py`.
 
 ## Recording replays and sweeps
 
@@ -168,6 +169,7 @@ JSON unless noted; errors are `{"error": "<code>", "detail": "…"}`. Resources 
 | `GET /api/jobs`, `/api/jobs/schema`, `/api/jobs/{id}`, `/api/jobs/{id}/log?tail=` | jobs, the flag whitelist, a job, its log (text) |
 | `POST /api/jobs` | `{kind: "train"\|"rollout"\|"sweep", args: {...}, then?: [...]}` → `202` |
 | `DELETE /api/jobs/{id}` | `SIGTERM` (clean stop); `?force=1`, 30 s later, `SIGKILL` |
+| `GET /api/research` | panels of `runs/research.json` with per-agent win, gem and outcome counts, per-layout rates and paired comparisons against the baseline and ceiling (`{available: false}` without a registry) |
 | `GET /api/events` | server-sent events: `run.updated`, `job.updated`, `replay.added`, `heartbeat` every 15 s |
 
 Limits: trajectory responses up to 8 MB (else `413`), `limit` up to 500, request bodies up to 64 KB.

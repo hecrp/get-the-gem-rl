@@ -5,6 +5,7 @@ import { init, state, on } from './state.js';
 import { ticker, nextSpeed } from './clock.js';
 import { renderWall, maximizeFocused, restoreMaximized } from './wall.js';
 import { renderRuns, renderReplays, renderLevels, renderOperate } from './pages.js';
+import { renderResearch } from './research.js';
 import { toast } from './ui.js';
 
 const main = document.getElementById('main');
@@ -38,6 +39,7 @@ async function route() {
     else if (page === 'replays') cleanup = await renderReplays(main, params);
     else if (page === 'levels') cleanup = await renderLevels(main);
     else if (page === 'operate') cleanup = await renderOperate(main);
+    else if (page === 'research') cleanup = await renderResearch(main);
     else cleanup = await renderWall(main, params);
   } catch (e) {
     console.error(e);
@@ -62,7 +64,7 @@ function keys(e) {
   else if (k === 't') toggleTheme();
   else if (k === 'f' || k === 'F') maximizeFocused();
   else if (k === 'Escape') { if (!restoreMaximized()) return; }
-  else if ('12345'.includes(k)) location.hash = ['#/wall', '#/runs', '#/replays', '#/levels', '#/operate'][Number(k) - 1];
+  else if ('123456'.includes(k)) location.hash = ['#/wall', '#/runs', '#/replays', '#/levels', '#/operate', '#/research'][Number(k) - 1];
   else return;
   e.preventDefault();
 }

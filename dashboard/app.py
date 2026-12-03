@@ -28,7 +28,7 @@ from game.level import canonical_json
 from game.replay_store import read_json, read_jsonl
 from rendering import palette
 
-from . import __version__, job_schema
+from . import __version__, job_schema, research
 from .analytics import group_bands, heatmap, sweep_summary
 from .jobs import JobManager, find_train_python
 from .stats import lttb
@@ -439,6 +439,20 @@ def create_app(runs_dir, *, demo: bool = False, train_python: str | None = None,
         if rec is None:
             raise ApiError(404, 'not_found', f'no reference solution for level {n}')
         return rec
+
+    # -- research ----------------------------------------------------------------------
+
+    @app.get('/api/research')
+    async def research_route(request: Request):
+        key = await asyncio.to_thread(research.registry_key, runs_dir)
+        hit = caches.get('research')
+        if not hit or hit[0] != key:
+            try:
+                payload = await asyncio.to_thread(research.summarize, runs_dir)
+            except research.RegistryError as e:
+                raise ApiError(422, 'invalid_registry', str(e))
+            hit = caches['research'] = (key, payload)
+        return etag_response(request, hit[1], key)
 
     # -- sweeps -------------------------------------------------------------------------
 
