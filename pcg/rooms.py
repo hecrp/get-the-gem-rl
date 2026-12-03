@@ -35,7 +35,7 @@ substream, so a level is always winnable when it is returned.
 from __future__ import annotations
 
 import heapq
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from game import Game, Level
 from game.actions import Action
@@ -141,7 +141,16 @@ class RoomsSpace:
         return {k: list(v) if isinstance(v, tuple) else v for k, v in asdict(self).items()}
 
     def generate(self, seed: int, physics: PhysicsConfig | None = None) -> Level:
-        return self.draw(seed).generate(seed, physics)
+        """A seed whose drawn chain cannot be built falls back to one room fewer,
+        down to one, so a training range has a level for every seed."""
+        cfg = self.draw(seed)
+        while True:
+            try:
+                return cfg.generate(seed, physics)
+            except GenerationError:
+                if cfg.rooms == 1:
+                    raise
+                cfg = replace(cfg, rooms=cfg.rooms - 1)
 
     def ref(self, seed: int, preset: str | None = None) -> dict:
         return {'kind': REF_KIND, 'preset': preset, 'seed': seed,

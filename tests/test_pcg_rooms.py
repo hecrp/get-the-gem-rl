@@ -139,3 +139,20 @@ def test_rooms_space_draws_per_seed_and_round_trips():
     assert 'clock' not in RoomsConfig().to_dict()                     # earlier refs unchanged
     with pytest.raises(ValueError):
         RoomsSpace(rooms=(5, 2))
+
+
+def test_rooms_space_falls_back_to_fewer_rooms_when_a_chain_cannot_be_built(monkeypatch):
+    from pcg.rooms import GenerationError, RoomsSpace
+    built = RoomsConfig.generate
+
+    def fails_above_two(self, seed, physics=None):
+        if self.rooms > 2:
+            raise GenerationError('test')
+        return built(self, seed, physics)
+
+    monkeypatch.setattr(RoomsConfig, 'generate', fails_above_two)
+    space = RoomsSpace(rooms=(4, 4))
+    assert len(space.generate(3).metadata['rooms']) == 2
+    monkeypatch.setattr(RoomsConfig, 'generate', lambda self, seed, physics=None: (_ for _ in ()).throw(GenerationError('x')))
+    with pytest.raises(GenerationError):
+        space.generate(3)
