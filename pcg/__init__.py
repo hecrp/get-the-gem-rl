@@ -21,14 +21,18 @@ from .generator import (
     generate_level,
     level_to_dict,
 )
+from .generator_v2 import GenConfigV2, VariedSpace, generate_level_v2, resolve_ref_v2
 from .jump_table import JumpTable, build_jump_table
+from .rooms import RoomsConfig, RoomsSpace, resolve_ref_rooms
 from .metrics import LevelMetrics, metrics
 
 __all__ = [
     'generate_level', 'GenConfig', 'GenFail', 'GenerationError',
     'GENERATOR_VERSION', 'LevelDistribution', 'LevelPack', 'PRESETS',
     'JumpTable', 'build_jump_table', 'LevelMetrics', 'metrics', 'level_to_dict',
-    'pcg_ref', 'preset_name',
+    'pcg_ref', 'preset_name', 'GenConfigV2', 'VariedSpace', 'generate_level_v2',
+    'resolve_ref_v2', 'V2_SIZES', 'PRESETS_V2', 'ALL_PRESETS', 'RoomsConfig', 'RoomsSpace',
+    'resolve_ref_rooms', 'PRESETS_ROOMS',
 ]
 
 PRESETS: dict[str, GenConfig] = {
@@ -40,10 +44,51 @@ PRESETS: dict[str, GenConfig] = {
     'huge': GenConfig(cols=240, rows=160, difficulty=0.7),
 }
 
+# Generator v2 (``pcg.generator_v2``): every seed draws its own size (for
+# ``v2_mixed``), difficulty, hazard density, ledge widths, branches, thick
+# ledges, start and door placement. They live in their own dict so code that
+# walks ``PRESETS`` keeps seeing only v1 configs; ``ALL_PRESETS`` has both.
+V2_SIZES = ((120, 80), (150, 100), (180, 120), (210, 140), (240, 160),
+            (240, 80), (180, 80), (90, 160), (120, 160))
+PRESETS_V2 = {
+    'v2_large': VariedSpace(sizes=((120, 80),), name='v2_large'),
+    'v2_huge': VariedSpace(sizes=((240, 160),), name='v2_huge'),
+    'v2_mixed': VariedSpace(sizes=V2_SIZES, name='v2_mixed'),
+    # Smaller fixed sizes, for the size ladder of rl.ladder: one screen (30x20 tiles,
+    # 240x160 px), 2x2 and 3x3 screens.
+    'v2_30x20': VariedSpace(sizes=((30, 20),), name='v2_30x20'),
+    'v2_60x40': VariedSpace(sizes=((60, 40),), name='v2_60x40'),
+    'v2_90x60': VariedSpace(sizes=((90, 60),), name='v2_90x60'),
+    # The base rung of rl.ladder as a training distribution: v2_huge without
+    # branches, hazards or thick ledges, floor start and door at the spawn.
+    'v2_huge_easy': VariedSpace(sizes=((240, 160),), hazards=(0.0, 0.0), branches=(0.0, 0.0),
+                                thick=(0.0, 0.0), start_ledge=0.0, door_route=0.0,
+                                name='v2_huge_easy'),
+}
+# Room chains (``pcg.rooms``): enclosed screen-sized rooms in a line going
+# right or up, one way in and one way out each, the gem in the last one.
+PRESETS_ROOMS = {
+    'rooms_1': RoomsConfig(rooms=1, name='rooms_1'),
+    'rooms_4': RoomsConfig(rooms=4, name='rooms_4'),
+    'rooms_8': RoomsConfig(rooms=8, name='rooms_8'),
+    'rooms_12': RoomsConfig(rooms=12, name='rooms_12'),
+    'rooms_15': RoomsConfig(rooms=15, name='rooms_15'),
+    'rooms_8_hard': RoomsConfig(rooms=8, difficulty=0.8, hazards=0.7, name='rooms_8_hard'),
+    'rooms_8_max': RoomsConfig(rooms=8, difficulty=1.0, hazards=1.0, name='rooms_8_max'),
+    'rooms_15_max': RoomsConfig(rooms=15, difficulty=1.0, hazards=1.0, name='rooms_15_max'),
+    # Training: 1 to 8 rooms per seed, twice the estimated clock.
+    'rooms_train': RoomsSpace(rooms=(1, 8), clock=2.0, name='rooms_train'),
+    # Harder training: up to the longest chain that fits (15 rooms), difficulty
+    # and hazards up to 1, one and a half times the estimated clock.
+    'rooms_train_hard': RoomsSpace(rooms=(1, 15), difficulty=(0.5, 1.0), hazards=(0.3, 1.0),
+                                   clock=1.5, name='rooms_train_hard'),
+}
+ALL_PRESETS = {**PRESETS, **PRESETS_V2, **PRESETS_ROOMS}
+
 
 def preset_name(config: GenConfig) -> str | None:
     """The name of the preset whose config equals ``config``, else ``None``."""
-    for name, preset in PRESETS.items():
+    for name, preset in ALL_PRESETS.items():
         if preset == config:
             return name
     return None
@@ -51,7 +96,10 @@ def preset_name(config: GenConfig) -> str | None:
 
 def pcg_ref(seed: int, config: GenConfig, preset: str | None = None) -> dict:
     """JSON-native provenance of a generated level (``LevelRef``):
-    the full config is kept because presets may change over time."""
+    the full config is kept because presets may change over time. Generator
+    v2 configs give ``{"kind": "pcg_v2", ...}`` (see ``resolve_ref_v2``)."""
+    if hasattr(config, 'ref'):
+        return config.ref(seed, preset if preset is not None else preset_name(config))
     return {'kind': 'pcg', 'preset': preset if preset is not None else preset_name(config),
             'seed': seed, 'config': _config_dict(config),
             'generator_version': GENERATOR_VERSION}
@@ -107,7 +155,7 @@ class LevelDistribution:
         if level is not None:
             self._cache.move_to_end(seed)
             return level
-        level = generate_level(seed, self.config)
+        level = self._generate(seed)
         self._cache[seed] = level
         if len(self._cache) > self._cache_size:
             self._cache.popitem(last=False)
@@ -118,6 +166,11 @@ class LevelDistribution:
             return self.get(_draw(rng, self.num_levels))
         seed = _draw(rng, None)
         self.last_ref = pcg_ref(seed, self.config, self.preset)
+        return self._generate(seed)
+
+    def _generate(self, seed: int):
+        if hasattr(self.config, 'generate'):           # generator v2
+            return self.config.generate(seed)
         return generate_level(seed, self.config)
 
 

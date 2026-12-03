@@ -79,6 +79,85 @@ PRESETS = {
 | `large` | 120×80 | 960×640 | 0.5 |
 | `huge` | 240×160 | 1920×1280 | 0.7 |
 
+## Generator v2 (`pcg/generator_v2.py`)
+
+Version 1 stays unchanged: every v1 level keeps its identity, and `PRESETS` holds only v1 configs. Version 2 is a copy of the v1 pipeline with more knobs, and a *space* of configurations from which every seed draws its own.
+
+`GenConfigV2` has every `GenConfig` field plus:
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `ledge_w` | `None` | `(min, max)` ledge width in tiles; `None` derives it from `difficulty` as in v1 |
+| `hazards` | `None` | hazard density in `[0, 1]`; `None` uses `difficulty` as in v1 |
+| `branches` | `0.0` | dead-end branches per path ledge, each a chain of `branch_len` ledges |
+| `branch_len` | `(2, 5)` | ledges per branch |
+| `thick` | `0.0` | probability that a ledge becomes a block 2 to 4 tiles deep |
+| `start` | `"floor"` | `"ledge"`: spawn and door on a wide ledge in any room, so the gem can lie below |
+| `door` | `"spawn"` | `"route"`: the door sits on a ledge partway along the route (spawn → gem → door) |
+| `floor_return` | `False` | ledge start: a chain of ledges from the floor of the world back up to the route |
+
+`VariedSpace` draws a `GenConfigV2` per seed from its own substream: size (from `sizes`), difficulty, hazard density, branches, thickness, ledge widths, start and door placement. When a draw cannot be laid out after `max_attempts`, the seed draws again deterministically, and `metadata.generator.redraw` records which draw it kept.
+
+`VariedSpace.variant(seed, **override)` builds the level of `seed` with some knobs of its kept draw replaced, for example `start='floor'`; everything else is as drawn, and an override equal to the drawn value gives the same level. `rl/ladder.py` uses it to measure what each knob costs a policy, map by map.
+
+Reversibility covers the critical path, not the floor of the world. With `start='ledge'` the floor is off the route, and the lowest ledges over it can be higher than a jump (about 40 px). A player who drops to the floor stays alive and cannot get back. On 104 of 138 ledge-start `v2_huge` panel maps, the gem cannot be reached from the floor.
+
+`floor_return=True` (on `GenConfigV2` and `VariedSpace`, off by default) fixes that. After the critical path, it grows a chain of reversible ledges down from a path ledge until one is within a jump of the floor, keeps a take-off strip beside it clear, and keeps the floor under both free of pits and spikes. The chain is in `metadata.floor_return`. With the knob off, nothing changes: the field is left out of the config dict and levels keep their hashes.
+
+```python
+PRESETS_V2 = {
+    'v2_large': VariedSpace(sizes=((120, 80),)),
+    'v2_huge':  VariedSpace(sizes=((240, 160),)),
+    'v2_mixed': VariedSpace(sizes=V2_SIZES),   # nine sizes from 120x80 to 240x160, tall and wide
+    'v2_30x20': VariedSpace(sizes=((30, 20),)),   # one screen; also v2_60x40, v2_90x60 (size ladder)
+    'v2_huge_easy': VariedSpace(sizes=((240, 160),), hazards=(0, 0), branches=(0, 0), thick=(0, 0),
+                                start_ledge=0.0, door_route=0.0),  # the all-easy rung of rl.ladder
+}
+ALL_PRESETS = {**PRESETS, **PRESETS_V2, **PRESETS_ROOMS}   # what rl.ppo's --preset accepts
+```
+
+`LevelDistribution` accepts either kind of config. A v2 level's ref is `{"kind": "pcg_v2", "preset", "seed", "config", "generator_version": 2}`, and `resolve_ref_v2(ref)` (also `rl.rollout.resolve_ref`) rebuilds the level. Its metadata keeps the drawn config, `waypoints` (the route, as in v1), `branches`, `door_waypoint` (0 when the door is next to the spawn) and extra `stats`.
+
+Every addition goes through the same placement checks as v1 ledges: free air and unreserved jump corridors. The guided solver solved every level in the sample checked when v2 was added (see `tests/test_pcg_generator_v2.py`). A `v2_huge` level takes about 0.5 to 1 s to generate, against about 0.15 s for v1 `huge`.
+
+## Room chains (`pcg/rooms.py`)
+
+A v2 level is one big open space, with rooms only as a virtual grid: a player can go anywhere and get lost. A room chain is built like a platformer level instead. Screen-sized rooms (30×20 tiles by default) are enclosed by walls and joined in a line that goes right or up. Each room has exactly one way in and one way out, and the gem is at the top of the last room.
+
+```python
+from pcg import RoomsConfig, PRESETS_ROOMS
+level = RoomsConfig(rooms=6, difficulty=0.5, hazards=0.3).generate(seed=3)
+level = PRESETS_ROOMS['rooms_4'].generate(7)   # also rooms_1, rooms_8
+level = PRESETS_ROOMS['rooms_train'].generate(7)   # RoomsSpace: 1-8 rooms drawn per seed
+```
+
+![Eight rooms at difficulty 0.8 and hazards 0.7; spawn in blue, gem in green, spikes in red](../research_notes/rooms/example_hard.png)
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `rooms` | `6` | rooms in the chain; at 30×20 at most 15 fit in the 1920×1280 world |
+| `room_w`, `room_h` | `30`, `20` | room size in tiles, walls included (at least 20×16) |
+| `difficulty` | `0.5` | take-off windows and ledge widths as in v1, and how high doorways sit |
+| `hazards` | `0.3` | spikes on climb ledges and on room floors; `0` = none |
+| `up` | `0.5` | probability that the next room is above rather than to the right |
+| `distractors` | `True` | dead-end ledges off the climb |
+| `win_condition` | `"gem"` | `"exit_with_gem"` puts a door beside the gem |
+| `max_attempts`, `room_tries` | `12`, `8` | attempts at the whole level, rebuilds of one room within an attempt |
+| `clock` | `1.0` | multiplies the estimated step limit; the layout is unchanged, and at `1.0` it is left out of the config so earlier refs and hashes hold |
+
+`RoomsSpace(rooms=(lo, hi), difficulty=(lo, hi), hazards=(lo, hi), up, clock, win_condition)` is a distribution of these configs: each seed draws its own from a substream of the seed, uniformly within the ranges, so one preset mixes short and long chains. Its refs carry `{"type": "space", ...}` as `config`. The training preset `rooms_train` draws 1 to 8 rooms with the clock ×2; `rooms_1`, `rooms_4` and `rooms_8` are fixed evaluation presets, and `rooms_12` and `rooms_8_hard` (difficulty 0.8, hazards 0.7) are harder ones. `rooms_15` is the longest chain that fits the world size limit (8 rooms across, 8 up), and `rooms_8_max` and `rooms_15_max` set difficulty and hazards to 1. `rooms_train_hard` draws 1 to 15 rooms, difficulty 0.5–1 and hazards 0.3–1 with the clock ×1.5. Generation can fail: 2 of the first 256 `rooms_12` seeds from 70,000,000 give no level within `max_attempts`, and 2 of 24 `rooms_15` seeds in a probe. A 15-room level takes 5 to 20 s to generate, up to 90 s, so training uses a level cache.
+
+How a level is built:
+
+1. **Chain.** A walk of right and up steps within the world size. Cells off the chain are solid, so the world is the rooms and nothing else.
+2. **Transitions.** A right exit is a 3-tile doorway in the shared wall, its sill some tiles above the floor (higher with `difficulty`), with a porch ledge on each side. An up exit is a 4-tile hole in the floor of the room above, over a ledge from which that floor is 4 tiles up; the ceiling over the ledge is cut back so the jump has room.
+3. **Climb.** In each room, a chain of reversible ledges grows from a stretch of the floor to the exit ledge (or, in the last room, to a high point under the gem), with the same jump table and placement checks as v1 and v2. Then come distractor ledges, spikes on wide climb ledges, and floor spikes away from landing zones.
+4. **Check.** Each room is simulated: a best-first search over whole decisions (`pcg.rooms.reachable`) must get from the room's entry to standing in the next room, or to the gem. A room that fails is rebuilt from its next substream. Whole levels were also searched end to end: 96 of 96 levels were winnable for each config tried (6 rooms at default, easy and hard settings; 10 easy rooms; 1 room).
+
+Every ledge can be walked off, and the floor of every room leads to the climb, so a living player can always get back on route. The world is enclosed, so deaths are spikes, never falls. `metadata.rooms` lists each room's `box` (`[col, row, w, h]`), `exit` and `entry` (pixel position of the arrival point: left edge and feet). The checkpoint rule uses them: `rl.env.GemEnv(respawn='room')` (`--room-respawn` in `rl.ppo`, `--respawn room` in `rl.expert_iteration evaluate`) turns a death into a respawn at the entry of the room the player died in (`rl.env.room_of`, `respawn_in_room`), at rest, keeping the gem and the clock. `metadata.waypoints` holds each room's climb.
+
+A level of 6 rooms takes a median of about 1.6 s to generate, most of it in the simulated check. A ref is `{"kind": "pcg_rooms", "preset", "seed", "config", "generator_version": 1}` (`resolve_ref_rooms`, also `rl.rollout.resolve_ref`). `research_notes/rooms/render.py` draws example levels to PNG.
+
 ## `LevelDistribution` and `LevelPack`
 
 ```python
