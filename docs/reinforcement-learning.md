@@ -836,6 +836,29 @@ The tables give the win rate on dev seeds, with 256 maps per preset; each arm wa
 
   The likely cause is the respawn rule: in training, a death costs nothing but the walk back from the entry. This is not tested yet. A death penalty, or respawn on only part of the episodes, would test it.
 
+### Harder room chains
+
+Two arms continue from `rooms_hardmix` with its flags for 20M steps (`runs/ppo_rooms_hard_20261203/queue.sh`, 4 h side by side). They train on `rooms_train_hard`: 1 to 15 rooms, difficulty 0.5–1, hazards 0.3–1 and the clock ×1.5, on 8,000 cached levels from seed 2,000,000. 8 of the 32 environments still play `v2_huge`.
+
+* **`hard`:** the room respawn rule while training.
+* **`hard_plain`:** a death ends the episode, as in plain play.
+
+The table gives the win rate on 256 dev seeds per preset (70,000,000), plain play / room respawn. `rooms_15` is the longest chain that fits the world, and `max` sets difficulty and hazards to 1. 28 of the 256 `rooms_15` seeds and 5 of the `rooms_15_max` seeds cannot be generated and are left out.
+
+| Preset | `rooms_hardmix` | `hard` | `hard_plain` |
+|---|---|---|---|
+| `rooms_8` | — | 95.3 / 98.0 % | 94.5 / 96.5 % |
+| `rooms_8_hard` | — | 78.9 / 94.1 % | 87.9 / 94.1 % |
+| `rooms_15` | 81.1 / 95.2 % | 89.5 / 97.4 % | 95.2 / 96.9 % |
+| `rooms_8_max` | 70.7 / 92.2 % | 81.6 / 93.8 % | 85.9 / 92.6 % |
+| `rooms_15_max` | 51.8 / 89.6 % | 67.7 / 94.4 % | 79.7 / 92.0 % |
+
+* **Training without respawn makes the network alone much safer.** In plain play `hard_plain` gains 14 to 28 points over `rooms_hardmix` on the three new presets, paired +34/−2, +48/−9 and +82/−12 (sign p ≤ 2·10⁻⁷). `hard` gains 8 to 16 points. On `rooms_15_max`, `hard_plain` ends 41 of 251 episodes on a spike, against 77 for `hard` and 111 for `rooms_hardmix`. This confirms the guess of the previous section: with respawn, a death costs almost nothing in training, and the network learns to take risks.
+* **With respawn the two arms are level.** Both win 92 to 97 %, 0 to 5 points over `rooms_hardmix`; only `hard` on `rooms_15_max` is a significant gain (+16/−4, p = 0.01). `hard_plain` dies far less often: 41 episodes with any death on `rooms_15_max`, against 77 for `hard`.
+* **The final seeds agree.** With respawn on seeds 72,000,000, `rooms_8_max` goes from 89.5 % to 95.3 % for both arms, and `rooms_15_max` from 85.0 % to 92.9 % (`hard`) and 90.9 % (`hard_plain`).
+* **What remains are timeouts.** With respawn, 14 to 20 of the 251 `rooms_15_max` episodes still run out of time, and the median win takes about 2,500 frames.
+* **The old maps.** In plain play, `v2_huge` and `huge` stay at 29 / 57 % (`hard`) and 28 / 59 % (`hard_plain`), against 25 / 61 % for `rooms_hardmix`. These maps are no longer a goal: the project now targets room chains only.
+
 ### Training throughput
 
 A profile of PPO on `v2_huge` showed most of the wall time going to level generation: a `v2_huge` level takes about two seconds to generate, and with `--num-levels 0` every reset generates one. Three changes remove that and other overheads without changing what is learned (a 20-update run gives the same returns to the last digit):
