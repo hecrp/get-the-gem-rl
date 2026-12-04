@@ -156,3 +156,62 @@ def test_rooms_space_falls_back_to_fewer_rooms_when_a_chain_cannot_be_built(monk
     monkeypatch.setattr(RoomsConfig, 'generate', lambda self, seed, physics=None: (_ for _ in ()).throw(GenerationError('x')))
     with pytest.raises(GenerationError):
         space.generate(3)
+
+
+def test_fixed_size_levels_keep_their_layout():
+    # Level caches and refs of the fixed-size presets depend on this layout.
+    assert level_hash(RoomsConfig(rooms=3).generate(4)) == \
+        'sha256:bbea53985e31fb2134b4978d67f7cb4c41cc9c1263e574558d71e3d2ae82f94e'
+
+
+@pytest.fixture(scope='module')
+def varying():
+    return RoomsConfig(rooms=4, min_w=18, min_h=12), RoomsConfig(rooms=4, min_w=18, min_h=12).generate(3)
+
+
+def test_rooms_of_varying_size_sit_in_their_cells_with_dark_rock_around(varying):
+    cfg, level = varying
+    rows = level.tiles
+    rooms = level.metadata['rooms']
+    assert len({tuple(r['box'][2:]) for r in rooms}) > 1
+    for room in rooms:
+        c0, r0, w, h = room['box']
+        x0, y0, cw, ch = room['cell']
+        assert (cw, ch) == (cfg.room_w, cfg.room_h)
+        assert cfg.min_w <= w and cfg.min_h <= h
+        assert x0 <= c0 and c0 + w <= x0 + cw and y0 <= r0 and r0 + h <= y0 + ch
+    dark = level.metadata['dark']
+    assert dark
+    for x, y, w, h in dark:                              # deep rock: solid, solid all around
+        for r in range(y // 8, (y + h) // 8):
+            for c in range(x // 8, (x + w) // 8):
+                for rr in range(max(r - 1, 0), min(r + 1, len(rows) - 1) + 1):
+                    for cc in range(max(c - 1, 0), min(c + 1, len(rows[0]) - 1) + 1):
+                        assert rows[rr][cc] == '#'
+    assert reachable(level, node_limit=4000)
+    ref = pcg_ref(3, cfg, 'x')
+    assert ref['config']['min_w'] == 18
+    from rl.rollout import resolve_ref
+    assert level_hash(resolve_ref(ref)) == level_hash(level)
+
+
+def test_the_camera_stays_on_the_current_room(varying):
+    from game.camera import room_viewport, viewport
+    _, level = varying
+    rooms = level.metadata['rooms']
+    for room in rooms:
+        x, feet = room['entry']
+        vp = room_viewport(level, x, feet - 16)
+        c0, r0, w, h = room['cell']
+        assert (vp.x, vp.y, vp.w, vp.h) == (c0 * 8, r0 * 8, 240, 160)
+    other = LevelDistribution(ALL_PRESETS['tiny'], 1).get(0)
+    assert room_viewport(other, 10, 10) is None
+    assert viewport(other, 10, 10) is not None
+
+
+def test_varying_size_is_validated():
+    with pytest.raises(ValueError):
+        RoomsConfig(min_w=18)
+    with pytest.raises(ValueError):
+        RoomsConfig(min_w=10, min_h=12)
+    assert 'min_w' not in RoomsConfig().to_dict()

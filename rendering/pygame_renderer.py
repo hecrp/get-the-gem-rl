@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pygame
 
-from game.camera import compute_viewport, round_half_up
+from game.camera import compute_viewport, round_half_up, viewport
 
 if TYPE_CHECKING:
     from game import Game
@@ -86,6 +86,9 @@ class PygameRenderer:
                 for x in range(box.left, box.right, SPIKE_PERIOD):
                     pygame.draw.polygon(surf, HAZARD,
                                         spike_polygon(x, box.top, box.bottom, box.right))
+            # rock nobody can see from inside a room (pcg.rooms of varying size)
+            for x, y, w, h in (getattr(level, 'metadata', None) or {}).get('dark', ()):
+                pygame.draw.rect(surf, VOID, (x, y, w, h))
             self._static_level = level
             self._static_surface = surf
         return self._static_surface
@@ -108,7 +111,10 @@ class PygameRenderer:
                         "use FOLLOW or a larger canvas")
         else:
             cw, ch = vw, vh
-            vp = compute_viewport(lw, lh, state.player_x, state.player_y, vw, vh)
+            if getattr(level, 'width', None) is None:      # minimal test mocks
+                vp = compute_viewport(lw, lh, state.player_x, state.player_y, vw, vh)
+            else:
+                vp = viewport(level, state.player_x, state.player_y, vw, vh)
             cam_x, cam_y = vp.x, vp.y
 
         if self._canvas is None or self._canvas.get_size() != (cw, ch):

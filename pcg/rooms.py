@@ -17,6 +17,14 @@ Exits:
 * ``up``: a hole in the ceiling. A ledge under it is within a jump of the
   floor of the room above, and the ceiling over that ledge is cut back.
 
+Rooms of varying size (``min_w``/``min_h``): every room still owns one
+screen-sized cell of the grid (``room_w`` x ``room_h``, the camera's view),
+but its walls enclose a smaller box inside it, drawn per room. The rest of
+the cell is solid rock, which ``metadata["dark"]`` marks for the renderers to
+paint black. A ``right`` exit then becomes a short corridor through the rock
+from one box to the next; an ``up`` exit needs the two boxes to touch, so the
+lower room sits at the top of its cell and the upper one at the bottom.
+
 The floor of every room is solid (spikes aside), and every ledge in a room can
 be left by walking off it, so a living player can always get back to the floor
 and climb again: no living state is unwinnable. The world is enclosed, so a
@@ -51,6 +59,9 @@ EMPTY, SOLID, SPIKE = 0, 1, 2
 DOOR_H = 3            # doorway height in tiles (the player is 2 tiles tall)
 HOLE_W = 4            # width of a ceiling hole
 UP_RISE = 4           # floor of the room above, in tiles above the ledge under the hole
+MIN_W, MIN_H = 18, 12  # smallest room box: a climb, a ceiling hole that overlaps the next room
+UP_ENTRY_W = 24       # smallest box of a room entered through a hole in its floor
+BOX_TRIES = 6         # redraws of the next room's box before a room of varying size fails
 
 
 class GenFail(Exception):
@@ -75,10 +86,17 @@ class RoomsConfig:
     room_tries: int = 8             # rebuilds of one room before the attempt fails
     name: str = 'rooms'
     clock: float = 1.0              # multiplies the estimated step limit (layout unchanged)
+    min_w: int | None = None        # rooms of varying size: each room's box is drawn in
+    min_h: int | None = None        # [min_w, room_w] x [min_h, room_h] inside its cell
 
     def __post_init__(self):
         if self.room_w < 20 or self.room_h < 16:
             raise ValueError('room size: expected at least 20x16 tiles')
+        if (self.min_w is None) != (self.min_h is None):
+            raise ValueError('min_w, min_h: set both or neither')
+        if self.min_w is not None and not (MIN_W <= self.min_w <= self.room_w
+                                           and MIN_H <= self.min_h <= self.room_h):
+            raise ValueError(f'min_w, min_h: expected {MIN_W}..room_w and {MIN_H}..room_h')
         if not 0 <= self.difficulty <= 1 or not 0 <= self.hazards <= 1 or not 0 <= self.up <= 1:
             raise ValueError('difficulty, hazards, up: expected values in [0, 1]')
         if self.win_condition not in ('gem', 'exit_with_gem'):
@@ -93,8 +111,9 @@ class RoomsConfig:
 
     def to_dict(self) -> dict:
         out = asdict(self)
-        if out['clock'] == 1.0:         # keeps the refs and hashes of earlier levels
-            del out['clock']
+        for key, default in (('clock', 1.0), ('min_w', None), ('min_h', None)):
+            if out[key] == default:     # keeps the refs and hashes of earlier levels
+                del out[key]
         return out
 
     def generate(self, seed: int, physics: PhysicsConfig | None = None) -> Level:
@@ -123,22 +142,30 @@ class RoomsSpace:
     clock: float = 1.0
     win_condition: str = 'gem'
     name: str = 'rooms_space'
+    min_w: int | None = None
+    min_h: int | None = None
 
     def __post_init__(self):
         for lo, hi in (self.rooms, self.difficulty, self.hazards):
             if lo > hi:
                 raise ValueError('ranges: expected (lo, hi) with lo <= hi')
         self.draw(0)                    # validates the extremes through RoomsConfig
-        RoomsConfig(rooms=self.rooms[1], clock=self.clock, win_condition=self.win_condition)
+        RoomsConfig(rooms=self.rooms[1], clock=self.clock, win_condition=self.win_condition,
+                    min_w=self.min_w, min_h=self.min_h)
 
     def draw(self, seed: int) -> RoomsConfig:
         rng = substream(seed, 0, 'space')
         return RoomsConfig(rooms=rng.rint(*self.rooms), difficulty=_q(rng, *self.difficulty),
                            hazards=_q(rng, *self.hazards), up=self.up, clock=self.clock,
-                           win_condition=self.win_condition, name=self.name)
+                           win_condition=self.win_condition, name=self.name,
+                           min_w=self.min_w, min_h=self.min_h)
 
     def to_dict(self) -> dict:
-        return {k: list(v) if isinstance(v, tuple) else v for k, v in asdict(self).items()}
+        out = {k: list(v) if isinstance(v, tuple) else v for k, v in asdict(self).items()}
+        for key in ('min_w', 'min_h'):
+            if out[key] is None:        # keeps the refs of earlier spaces
+                del out[key]
+        return out
 
     def generate(self, seed: int, physics: PhysicsConfig | None = None) -> Level:
         """A seed whose drawn chain cannot be built falls back to one room fewer,
@@ -189,6 +216,10 @@ class Room:
     gy: int
     c0: int = 0                     # top-left tile of the room box (walls included)
     r0: int = 0
+    w: int = 0                      # box size in tiles, walls included
+    h: int = 0
+    cx: int = 0                     # top-left tile of the room's screen cell
+    cy: int = 0
     entry: tuple = ()               # (col, row) of the tile the player stands in on arrival
     exit: str = 'goal'              # 'right', 'up' or 'goal'
     target: Ledge | None = None     # the ledge the climb must reach (porch, ledge under the hole)
@@ -297,13 +328,63 @@ def _chain(rng, cfg: RoomsConfig) -> list[Room]:
     top = min(r.gy for r in rooms)
     for room, s in zip(rooms, steps + ['goal']):
         room.gy -= top
-        room.c0, room.r0 = room.gx * cfg.room_w, room.gy * cfg.room_h
+        room.cx, room.cy = room.gx * cfg.room_w, room.gy * cfg.room_h
+        room.c0, room.r0, room.w, room.h = room.cx, room.cy, cfg.room_w, cfg.room_h
         room.exit = s
     return rooms
 
 
+def _draw_box(rng, room: Room, prev: Room | None, cfg: RoomsConfig) -> bool:
+    """Draw ``room``'s box inside its cell so that the way in from ``prev`` can
+    be built: an ``up`` link needs the boxes to touch (lower room at the top of
+    its cell, upper room at the bottom) with enough shared columns for the
+    hole; a ``right`` link needs a doorway row that fits both rooms. False if
+    no draw fits."""
+    CW, CH = cfg.room_w, cfg.room_h
+    enter_up = prev is not None and prev.exit == 'up'
+    enter_door = prev is not None and prev.exit == 'right'
+    exit_up = room.exit == 'up'
+    for _ in range(16):
+        # a room entered from below loses ~13 floor columns to the hole and its landing
+        w = rng.rint(max(cfg.min_w, UP_ENTRY_W) if enter_up else cfg.min_w, CW)
+        h = CH if enter_up and exit_up else rng.rint(cfg.min_h, CH)
+        if enter_up:
+            rows = [room.cy + CH - h]                       # touches the room below
+        elif exit_up:
+            rows = [room.cy]                                # touches the room above
+        else:
+            rows = list(range(room.cy, room.cy + CH - h + 1))
+        if enter_door:
+            rows = [r for r in rows if _door_rows(prev, r, h, 0.0)]
+        cols = list(range(room.cx, room.cx + CW - w + 1))
+        if enter_up:
+            cols = [c for c in cols if _hole_cols(prev.c0, prev.w, c, w)]
+        if rows and cols:
+            room.w, room.h, room.r0, room.c0 = w, h, rng.choice(rows), rng.choice(cols)
+            return True
+    return False
+
+
+def _hole_cols(a_c0, a_w, b_c0, b_w) -> range:
+    """Columns where a ceiling hole may start: inside the lower box with the
+    margins of the fixed-size layout, and with room on the upper box's floor
+    for the landing beside it."""
+    return range(max(a_c0 + 6, b_c0 + 6), min(a_c0 + a_w - 7 - HOLE_W, b_c0 + b_w - 7 - HOLE_W) + 1)
+
+
+def _door_rows(a: Room, b_r0: int, b_h: int, difficulty: float) -> range:
+    """Rows ``y`` (the doorway's sill, the porch row in ``b``) for a doorway
+    from ``a`` to a box at ``b_r0`` of height ``b_h``: ``k = floor - y`` tiles
+    above ``a``'s floor as in the fixed-size layout, and inside ``b`` with
+    headroom over the porch."""
+    fa, fb = a.r0 + a.h - 1, b_r0 + b_h - 1
+    k_hi = a.h - 6
+    k_lo = max(3, round(3 + (k_hi - 3) * difficulty * 0.5))
+    return range(max(fa - k_hi, fb - (b_h - 6)), min(fa - k_lo, fb) + 1)
+
+
 def _generate_once(seed: int, attempt: int, cfg: RoomsConfig, table: JumpTable) -> Level:
-    RW, RH, D, HZ = cfg.room_w, cfg.room_h, cfg.difficulty, cfg.hazards
+    RW, RH, D, HZ = cfg.room_w, cfg.room_h, cfg.difficulty, cfg.hazards   # RW x RH: the cell
     window = table.window
     rng = substream(seed, attempt, 'layout')
     rooms = _chain(rng, cfg)
@@ -313,13 +394,22 @@ def _generate_once(seed: int, attempt: int, cfg: RoomsConfig, table: JumpTable) 
     reserved = [bytearray(C) for _ in range(R)]
 
     def interior(room):
-        return room.r0 + 1, room.r0 + RH - 2, room.c0 + 1, room.c0 + RW - 2
+        return room.r0 + 1, room.r0 + room.h - 2, room.c0 + 1, room.c0 + room.w - 2
 
-    for room in rooms:
+    def carve(room):
         r0, r1, c0, c1 = interior(room)
         for r in range(r0, r1 + 1):
             for c in range(c0, c1 + 1):
                 grid[r][c] = EMPTY
+
+    variable = cfg.min_w is not None
+    if variable:                        # boxes are drawn room by room in stage 2
+        if not _draw_box(substream(seed, attempt, 'box0'), rooms[0], None, cfg):
+            raise GenFail('room 0: no box')
+        carve(rooms[0])
+    else:
+        for room in rooms:
+            carve(room)
 
     def reserve(r0, r1, c0, c1, journal=None):
         for r in range(max(r0, 0), min(r1, R - 1) + 1):
@@ -332,17 +422,25 @@ def _generate_once(seed: int, attempt: int, cfg: RoomsConfig, table: JumpTable) 
     # ---- stage 1: transitions (doorways, ceiling holes) and entries ----------
     w_lo, w_hi = (3 if D > 0.6 else 4), (8 if D < 0.7 else 6)
     first = rooms[0]
-    first.entry = (first.c0 + 3, first.r0 + RH - 2)
+    first.entry = (first.c0 + 3, first.r0 + first.h - 2)
     first.keep = (first.c0 + 1, first.c0 + 8)
-    for a, b in zip(rooms, rooms[1:]):
-        fl = a.r0 + RH - 1                                   # floor row of a (and of b if beside)
+
+    def connect(a, b, rng) -> int:
+        """The doorway or ceiling hole from ``a`` into ``b``: sets ``a.target``,
+        ``b.entry`` and ``b.keep``; returns the corridor length in tiles."""
+        fl = a.r0 + a.h - 1                                  # floor row of a
         if a.exit == 'right':
-            k_hi = RH - 6
-            k = rng.rint(max(3, round(3 + (k_hi - 3) * D * 0.5)), k_hi)
-            y = fl - k
-            ca, cb = a.c0 + RW - 1, b.c0
+            if not variable:                                 # fixed size: b's floor is a's
+                k_hi = RH - 6
+                k = rng.rint(max(3, round(3 + (k_hi - 3) * D * 0.5)), k_hi)
+                y = fl - k
+            else:
+                rows = _door_rows(a, b.r0, b.h, D) or _door_rows(a, b.r0, b.h, 0.0)
+                y = rng.choice(list(rows))
+            ca, cb = a.c0 + a.w - 1, b.c0
             for r in range(y - DOOR_H, y):
-                grid[r][ca] = grid[r][cb] = EMPTY
+                for c in range(ca, cb + 1):                  # the doorway, through the rock between
+                    grid[r][c] = EMPTY
             wp = rng.rint(3, 5)
             a.target = Ledge(y, ca - wp, ca - 1)
             reserve(y - DOOR_H - 1, y - 1, ca - wp - 1, ca - 1)
@@ -352,9 +450,11 @@ def _generate_once(seed: int, attempt: int, cfg: RoomsConfig, table: JumpTable) 
             reserve(y - DOOR_H - 1, y + 2, cb + 1, porch.c1 + 2)
             b.entry = (porch.c0, y - 1)
             b.keep = (cb + 1, porch.c1 + 3)
+            return cb - ca - 1
         else:                                                # up
-            fb = fl - RH                                     # floor row of b
-            h0 = rng.rint(a.c0 + 6, a.c0 + RW - 7 - HOLE_W)
+            fb = a.r0 - 1                                    # floor row of b
+            cols = _hole_cols(a.c0, a.w, b.c0, b.w)         # the fixed size's range when equal
+            h0 = rng.rint(cols.start, cols.stop - 1)
             for c in range(h0, h0 + HOLE_W):
                 grid[fb][c] = EMPTY                          # hole in b's floor
             for c in range(h0 - 3, h0 + HOLE_W + 3):
@@ -369,6 +469,12 @@ def _generate_once(seed: int, attempt: int, cfg: RoomsConfig, table: JumpTable) 
             reserve(fb - 4, fb - 1, h0 - 5, h0 + HOLE_W + 4)
             b.entry = (land, fb - 1)
             b.keep = (h0 - 6, h0 + HOLE_W + 5)
+            return 0
+
+    corridors = 0
+    if not variable:
+        for a, b in zip(rooms, rooms[1:]):
+            corridors += connect(a, b, rng)
 
     # ---- stage 2: inside each room, a climb from the floor to the exit --------
     wmin = round(12 - 9 * D)
@@ -412,6 +518,11 @@ def _generate_once(seed: int, attempt: int, cfg: RoomsConfig, table: JumpTable) 
             else:
                 za, zb = (b1 - 1, a.c0 + 3), (max(b1 - 3, b0), a.c0 + 1)
             zones = [(a.r, za[0], za[1], 7 if a is lo else need_hi)]
+            if target is not None and cfg.min_w is not None:
+                # The jump onto an exit ledge near the ceiling: clearance up to the
+                # ceiling only (the simulated check decides). Fixed-size layouts keep
+                # the full 7 rows, so their levels do not change.
+                zones = [(a.r, za[0], za[1], min(zones[0][3], a.r - r_top))]
             if target is None:
                 zones.append((rb, zb[0], zb[1], 7 if b is lo else need_hi))
                 if not unreserved(rb, b0, b1):
@@ -484,7 +595,12 @@ def _generate_once(seed: int, attempt: int, cfg: RoomsConfig, table: JumpTable) 
             return [desc for _, _, desc in out]
 
         # the climb takes off from a stretch of floor (the floor is walkable end to end)
-        s0 = rng.rint(c_lo + 3, c_hi - 9)
+        s0 = None
+        if cfg.min_w is not None:       # on real floor, not over the hole of a room entered from below
+            starts = [c for c in range(c_lo + 3, c_hi - 8) if all(grid[fl][c + j] == SOLID for j in range(7))]
+            s0 = rng.choice(starts) if starts else None
+        if s0 is None:
+            s0 = rng.rint(c_lo + 3, c_hi - 9)
         start = Ledge(fl, s0, s0 + 6)
         frames, budget, pops = [[start, None, None]], 160, 0
         while True:
@@ -564,56 +680,122 @@ def _generate_once(seed: int, attempt: int, cfg: RoomsConfig, table: JumpTable) 
             grid[r][c] = SPIKE
         return path, extra, spikes, journal_all
 
-    goal = None
-    for i, room in enumerate(rooms):
+    def snapshot():
+        return [bytearray(row) for row in grid], [bytearray(row) for row in reserved]
+
+    def build_checked(i, room, tag):
+        """Build room ``i`` and check by simulation that its entry reaches the
+        next room (or the gem); ``room_tries`` layouts, else GenFail."""
         for t in range(cfg.room_tries):
-            rrng = substream(seed, attempt, f'room{i}.{t}')
-            snapshot = ([bytearray(row) for row in grid], [bytearray(row) for row in reserved])
+            rrng = substream(seed, attempt, f'room{i}.{tag}{t}')
+            snap = snapshot()
             try:
                 path, extra, spikes, journal = build_room(i, room, rrng)
             except GenFail:
-                grid[:], reserved[:] = snapshot
+                grid[:], reserved[:] = snap
                 continue
             if room.exit == 'goal':
-                goal = path[-1]
-                gem = (goal.mid, goal.r - 2)
-                box = None
+                gem, box = (path[-1].mid, path[-1].r - 2), None
             else:
-                nxt = rooms[i + 1]
-                ir0, ir1, ic0, ic1 = interior(nxt)
+                ir0, ir1, ic0, ic1 = interior(rooms[i + 1])
                 box = (ic0 * TILE_SIZE, ir0 * TILE_SIZE, (ic1 + 1) * TILE_SIZE, (ir1 + 1) * TILE_SIZE)
                 gem = (ic1 - 1, ir0 + 1)
             level = _emit(grid, room.entry, gem, None, 'gem', 99999, {})
-            ok = reachable(level, box, exact=False) or reachable(level, box)
-            if ok:
-                break
-            grid[:], reserved[:] = snapshot
+            if reachable(level, box, exact=False) or reachable(level, box):
+                return path, extra, spikes
+            grid[:], reserved[:] = snap
+        raise GenFail(f'room {i}: no valid layout in {cfg.room_tries} tries')
+
+    goal = None
+    for i, room in enumerate(rooms):
+        if not variable or i + 1 == len(rooms):
+            path, extra, spikes = build_checked(i, room, '' if not variable else 'last.')
         else:
-            raise GenFail(f'room {i}: no valid layout in {cfg.room_tries} tries')
+            # Draw the next box, link it and build this room; a room that cannot be
+            # built redraws only the next box (and its link), not the whole chain.
+            nxt = rooms[i + 1]
+            for bt in range(BOX_TRIES):
+                snap = snapshot()
+                if not _draw_box(substream(seed, attempt, f'box{i + 1}.{bt}'), nxt, room, cfg):
+                    continue
+                carve(nxt)
+                cor = connect(room, nxt, substream(seed, attempt, f'link{i}.{bt}'))
+                try:
+                    path, extra, spikes = build_checked(i, room, f'{bt}.')
+                except GenFail:
+                    grid[:], reserved[:] = snap
+                    continue
+                corridors += cor
+                break
+            else:
+                raise GenFail(f'room {i}: no valid layout in {BOX_TRIES} boxes for room {i + 1}')
+        if room.exit == 'goal':
+            goal = path[-1]
         waypoints.append([[l.r, l.c0, l.c1] for l in path[1:]])
         n_dis += len(extra)
         n_spikes += len(spikes)
         pts = [(path[0].c0 if room is first else room.entry[0], path[0].r)] + [(l.mid, l.r) for l in path[1:]]
-        est += sum(abs(a[0] - b[0]) + abs(a[1] - b[1]) for a, b in zip(pts, pts[1:])) + RW // 2
+        est += sum(abs(a[0] - b[0]) + abs(a[1] - b[1]) for a, b in zip(pts, pts[1:])) + room.w // 2
 
     # ---- stage 3: emit ----------------------------------------------------------
     gem = (goal.mid, goal.r - 2)
     door = (goal.c0 if goal.mid - goal.c0 >= 2 else goal.c1, goal.r - 1) \
         if cfg.win_condition == 'exit_with_gem' else None
+    est += corridors
     max_steps = max(1800, int(3 * est * TILE_SIZE / 1.5) // 100 * 100)
     max_steps = round(max_steps * cfg.clock)
     meta = {
         'generator': {'kind': REF_KIND, 'version': ROOMS_VERSION, 'seed': seed, 'attempt': attempt,
                       'config': cfg.to_dict()},
-        'rooms': [{'box': [r.c0, r.r0, RW, RH], 'exit': r.exit,
+        'rooms': [{'box': [r.c0, r.r0, r.w, r.h], 'exit': r.exit,
                    'entry': [r.entry[0] * TILE_SIZE, (r.entry[1] + 1) * TILE_SIZE]} for r in rooms],
         'waypoints': waypoints,
         'stats': {'rooms': len(rooms), 'path_ledges': sum(map(len, waypoints)),
                   'distractors': n_dis, 'spikes': n_spikes,
                   'up': sum(r.exit == 'up' for r in rooms), 'right': sum(r.exit == 'right' for r in rooms)},
     }
+    if cfg.min_w is not None:
+        for m, r in zip(meta['rooms'], rooms):
+            m['cell'] = [r.cx, r.cy, RW, RH]
+        meta['dark'] = _dark(grid)
+        meta['stats']['corridor_tiles'] = corridors
     return _emit(grid, first.entry, gem, door, cfg.win_condition, max_steps, meta,
                  name=f'rooms-{seed}')
+
+
+def _dark(grid) -> list[list[int]]:
+    """Solid tiles with no open tile among their 8 neighbours (rock nobody can
+    see from inside a room), as merged ``[x, y, w, h]`` rectangles in px."""
+    R, C = len(grid), len(grid[0])
+
+    def deep(r, c):
+        return all(grid[rr][cc] == SOLID
+                   for rr in range(max(r - 1, 0), min(r + 1, R - 1) + 1)
+                   for cc in range(max(c - 1, 0), min(c + 1, C - 1) + 1))
+
+    rects, open_ = [], {}                                    # (c0, c1) -> rect being grown down
+    for r in range(R):
+        runs, c = [], 0
+        while c < C:
+            if deep(r, c):
+                c1 = c
+                while c1 + 1 < C and deep(r, c1 + 1):
+                    c1 += 1
+                runs.append((c, c1))
+                c = c1 + 1
+            else:
+                c += 1
+        nxt = {}
+        for run in runs:
+            if run in open_:
+                open_[run][3] += 1
+                nxt[run] = open_.pop(run)
+            else:
+                nxt[run] = [run[0], r, run[1] - run[0] + 1, 1]
+        rects += open_.values()
+        open_ = nxt
+    rects += open_.values()
+    return sorted([c * TILE_SIZE, r * TILE_SIZE, w * TILE_SIZE, h * TILE_SIZE] for c, r, w, h in rects)
 
 
 def _emit(grid, spawn, gem, door, win, max_steps, meta, name='rooms-check') -> Level:

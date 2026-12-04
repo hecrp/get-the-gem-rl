@@ -78,6 +78,14 @@ PRESETS_ROOMS = {
     'rooms_15_max': RoomsConfig(rooms=15, difficulty=1.0, hazards=1.0, name='rooms_15_max'),
     # Training: 1 to 8 rooms per seed, twice the estimated clock.
     'rooms_train': RoomsSpace(rooms=(1, 8), clock=2.0, name='rooms_train'),
+    # Rooms of varying size: each box 18-30 x 12-20 tiles inside its screen cell,
+    # the rest of the cell dark rock, corridors between doorways.
+    'rooms_var_4': RoomsConfig(rooms=4, min_w=18, min_h=12, name='rooms_var_4'),
+    'rooms_var_8': RoomsConfig(rooms=8, min_w=18, min_h=12, name='rooms_var_8'),
+    'rooms_var_8_hard': RoomsConfig(rooms=8, difficulty=0.8, hazards=0.7, min_w=18, min_h=12,
+                                    name='rooms_var_8_hard'),
+    'rooms_var_train': RoomsSpace(rooms=(1, 8), difficulty=(0.5, 1.0), hazards=(0.3, 1.0),
+                                  min_w=18, min_h=12, clock=1.5, name='rooms_var_train'),
     # Harder training: up to the longest chain that fits (15 rooms), difficulty
     # and hazards up to 1, one and a half times the estimated clock.
     'rooms_train_hard': RoomsSpace(rooms=(1, 15), difficulty=(0.5, 1.0), hazards=(0.3, 1.0),

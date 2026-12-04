@@ -156,6 +156,18 @@ How a level is built:
 
 Every ledge can be walked off, and the floor of every room leads to the climb, so a living player can always get back on route. The world is enclosed, so deaths are spikes, never falls. `metadata.rooms` lists each room's `box` (`[col, row, w, h]`), `exit` and `entry` (pixel position of the arrival point: left edge and feet). The checkpoint rule uses them: `rl.env.GemEnv(respawn='room')` (`--room-respawn` in `rl.ppo`, `--respawn room` in `rl.expert_iteration evaluate`) turns a death into a respawn at the entry of the room the player died in (`rl.env.room_of`, `respawn_in_room`), at rest, keeping the gem and the clock. `metadata.waypoints` holds each room's climb.
 
+#### Rooms of varying size
+
+With `min_w` and `min_h` set, every room still owns one screen-sized cell of the grid (`room_w` x `room_h`, 30x20 tiles by default, which is the camera's 240x160 view), but its walls enclose a smaller box drawn per room in `[min_w, room_w] x [min_h, room_h]`. The rest of the cell is solid rock. `metadata.rooms[i].cell` gives the cell and `metadata.rooms[i].box` the box, and `metadata.dark` lists, as merged `[x, y, w, h]` rectangles in pixels, the solid tiles with no open tile among their 8 neighbours, which the renderers (pygame and the dashboard) paint black. A `right` exit becomes a doorway with a short corridor through the rock between the two boxes. An `up` exit needs the boxes to touch, so the lower room sits at the top of its cell and the upper one at the bottom, with enough shared columns for the hole. A room entered from below is at least `UP_ENTRY_W` (24) tiles wide, because the hole and its landing zone take about 13 floor columns. Boxes are at least `MIN_W` x `MIN_H` (18x12).
+
+![Eight rooms of varying size as the game draws them: dark rock around each box, corridors between doorways](../research_notes/rooms/example_varying.png)
+
+Generation is room by room: the next room's box is drawn, linked (doorway or hole) and the current room is built and checked by simulation. A room that cannot be built redraws only the next box (`BOX_TRIES`, 6), not the whole chain. In this mode the jump onto an exit ledge needs clearance only up to the ceiling, and the climb starts on real floor, never over the hole of a room entered from below. Fixed-size layouts keep their exact levels (a test pins one hash). In a probe of 32 seeds each, 8 rooms built 31 (`rooms_var_8`) and 32 (`rooms_var_8_hard`), with a median of 20 to 30 s per level; 15 rooms built only 14 of 32 at about 90 s each, so long chains of varying size are not yet practical.
+
+Presets: `rooms_var_4`, `rooms_var_8`, `rooms_var_8_hard` (difficulty 0.8, hazards 0.7) and the training space `rooms_var_train` (1 to 8 rooms, difficulty 0.5–1, hazards 0.3–1, clock ×1.5).
+
+The camera of every room-chain level, fixed or varying, stays on the screen cell of the room the player is in and jumps to the next one at the cell boundary (`game.camera.room_viewport`, used by `game.camera.viewport`, `Game.get_viewport`, the pygame FOLLOW view and the dashboard's follow camera). Other levels keep the follow camera. The grid observations of `rl.env` do not use the camera.
+
 A level of 6 rooms takes a median of about 1.6 s to generate, most of it in the simulated check. A ref is `{"kind": "pcg_rooms", "preset", "seed", "config", "generator_version": 1}` (`resolve_ref_rooms`, also `rl.rollout.resolve_ref`). `research_notes/rooms/render.py` draws example levels to PNG.
 
 ## `LevelDistribution` and `LevelPack`

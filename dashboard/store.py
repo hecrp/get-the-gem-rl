@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from game import Level
-from game.camera import compute_viewport
+from game.camera import viewport
 from game.level import canonical_json, level_hash
 from game.replay import reference_replays, rle_decode, simulate_replay
 from game.replay_store import load_stored_level, read_json, read_jsonl
@@ -635,7 +635,7 @@ class Store:
             xy = traj.xy
             camv = []
             for i in range(0, len(xy), 2):
-                vp = compute_viewport(level.width, level.height, xy[i], xy[i + 1])
+                vp = viewport(level, xy[i], xy[i + 1])
                 camv += (int(vp.x), int(vp.y))
             body['cam'] = camv
             body['view'] = [240, 160]

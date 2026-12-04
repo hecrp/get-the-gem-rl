@@ -2,7 +2,7 @@
 import random
 
 from .actions import Action, decode_action
-from .camera import compute_viewport
+from .camera import viewport
 from .constants import DEFAULT_MAX_STEPS, FROM_LEVEL
 from .collision import overlaps
 from .level import Level
@@ -171,10 +171,10 @@ class Game:
         self.rng.setstate(snapshot.rng_state)
 
     def get_viewport(self, view_w: int = 240, view_h: int = 160):
-        """Shortcut to the pure camera viewport for the current player position."""
+        """Shortcut to the pure camera viewport for the current player position
+        (fixed on the current room of a room-chain level)."""
         p = self.player
-        return compute_viewport(self.level.width, self.level.height, p.x, p.y,
-                                view_w, view_h)
+        return viewport(self.level, p.x, p.y, view_w, view_h)
 
     def get_state_dict(self) -> dict:
         s = self.get_state()

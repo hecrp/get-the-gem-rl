@@ -33,6 +33,9 @@ export function staticLayer(level) {
     const right = x0 + w, bottom = top + h;
     for (let x = x0; x < right; x += shapes.spike_period) fillPolygon(ctx, spikePolygon(x, top, bottom, right, shapes));
   }
+  // rock nobody can see from inside a room (pcg.rooms of varying size)
+  ctx.fillStyle = css.void;
+  for (const [x, y, w, h] of level.source?.metadata?.dark || []) ctx.fillRect(x, y, w, h);
   if (statics.size > 64) statics.delete(statics.keys().next().value);
   statics.set(level.hash, c);
   return c;

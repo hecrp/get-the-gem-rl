@@ -36,3 +36,27 @@ if __name__ == '__main__':
         level = RoomsConfig(**kw).generate(5)
         draw(level, f'research_notes/rooms/example_{name}.png')
         print(name, level.metadata['stats'], level.max_steps)
+
+
+def draw_game(level, path, room=None):
+    """The level as the game draws it: the whole world, or one room's screen."""
+    from game import Game
+    from rendering import PygameRenderer, ViewConfig, ViewMode
+    game = Game(level, max_steps=None)
+    game.reset()
+    if room is not None:
+        x, feet = level.metadata['rooms'][room]['entry']
+        game.player.x, game.player.y = float(x), float(feet - game.player.h)
+        view = ViewConfig(mode=ViewMode.FOLLOW)
+    else:
+        view = ViewConfig(mode=ViewMode.FULL, canvas_size=None)
+    surf = PygameRenderer(headless=True, view=view).draw(game)
+    pygame.image.save(pygame.transform.scale_by(surf, 3 if room is not None else 1), path)
+
+
+def varying():
+    from pcg import ALL_PRESETS
+    level = ALL_PRESETS['rooms_var_8'].generate(5)
+    draw_game(level, 'research_notes/rooms/example_varying.png')
+    draw_game(level, 'research_notes/rooms/example_varying_screen.png', room=1)
+    print('varying', level.metadata['stats'], [r['box'][2:] for r in level.metadata['rooms']])
