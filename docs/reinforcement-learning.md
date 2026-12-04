@@ -859,6 +859,49 @@ The table gives the win rate on 256 dev seeds per preset (70,000,000), plain pla
 * **What remains are timeouts.** With respawn, 14 to 20 of the 251 `rooms_15_max` episodes still run out of time, and the median win takes about 2,500 frames.
 * **The old maps.** In plain play, `v2_huge` and `huge` stay at 29 / 57 % (`hard`) and 28 / 59 % (`hard_plain`), against 25 / 61 % for `rooms_hardmix`. These maps are no longer a goal: the project now targets room chains only.
 
+### Rooms with enemies and lifts
+
+This is the first training in the new setting: rooms of varying size, with the movers described in [engine.md](engine.md#movers). Two arms continue the `hard` and `hard_plain` models above for 25M steps (`runs/ppo_rooms_mv_20261204/queue.sh`, 4.3 h side by side).
+
+* **Training levels:** `rooms_mv_train`, 1 to 8 rooms of 18–30 × 12–20 tiles, difficulty 0.5–1, hazards 0.3–1, enemies 0–1, lifts 0–1 and the clock ×1.5. There are 8,000 cached levels from seed 3,000,000.
+* **No mix:** the huge maps are gone from training.
+* **Mover view:** the network gets the four `--mover-view` channels, zero-initialised, so it starts out playing exactly like its parent.
+* **The arms:** `mv` trains with the room respawn rule, like `hard`. `mv_plain` trains without it, like `hard_plain`.
+
+The table gives the win rate on 256 dev seeds per preset (70,000,000), plain play / room respawn.
+
+* `rooms_mv_4` and `rooms_mv_8` have enemies and lifts at 0.5.
+* `rooms_mv_8_hard` has enemies at 1, difficulty 0.8 and hazards 0.7.
+* `rooms_var_8` has the same varying rooms without movers.
+* 12 of the 256 `rooms_mv_8` and `rooms_var_8` seeds and 1 `rooms_mv_4` seed cannot be generated and are left out.
+
+The parents were not run on `rooms_mv_4` and `rooms_mv_8_hard`. Their `rooms_8_max` figures come from the previous section, on the same seeds.
+
+| Preset | parent (`hard` / `hard_plain`) | `mv` | `mv_plain` |
+|---|---|---|---|
+| `rooms_mv_4` | — | 58.4 / 96.1 % | 74.5 / 86.7 % |
+| `rooms_mv_8` | 16.0 / 53.7 % · 16.4 / 43.9 % | 33.2 / 93.9 % | 58.2 / 80.7 % |
+| `rooms_mv_8_hard` | — | 28.5 / 93.0 % | 41.0 / 76.2 % |
+| `rooms_var_8` | 82.8 / 84.4 % · 79.1 / 79.1 % | 96.3 / 98.4 % | 97.1 / 97.5 % |
+| `rooms_8_max` | 81.6 / 93.8 % · 85.9 / 92.6 % | 81.2 / 96.9 % | 89.5 / 93.4 % |
+
+* **The parents cannot handle enemies.** With movers they win only 16 % in plain play, and with respawn they spend most of the episode dying: 5,729 deaths over 244 `rooms_mv_8` episodes for `hard`.
+* **Both arms learn the movers.**
+  * `mv_plain` goes from 16.4 % to 58.2 % on `rooms_mv_8` in plain play, paired +109/−7 (sign p ≈ 10⁻²⁴).
+  * With respawn, `mv` goes from 53.7 % to 93.9 %, paired +100/−2.
+  * Varying rooms without movers rise to 96–98 % for both arms, against about 80 % for the parents. Most of what the parents lose there are timeouts.
+  * `rooms_8_max`, which has fixed-size rooms and no movers, is not forgotten.
+* **The two training rules split the same way as before, but more sharply.**
+  * In plain play, `mv_plain` beats `mv` on every mover preset by 12 to 25 points (sign p ≤ 4·10⁻⁴).
+  * With respawn, `mv` beats `mv_plain` by 9 to 17 points. `mv_plain` then runs out of time more often: 47 and 61 timeouts on the eight-room presets, against 15 and 18 for `mv`.
+  * Training with respawn teaches the network to cross a dangerous room by trying again. Training without it teaches the network to avoid dying, at some cost in reaching the far rooms in time.
+* **Enemies are what kills the network alone.** Re-running the plain episodes of the two eight-room mover presets and tagging each death by what touched the player:
+  * `mv_plain`: 87 of 95 deaths on `rooms_mv_8` and 123 of 144 on `rooms_mv_8_hard` are by an enemy; the rest are spikes or falls;
+  * `mv`: 159 of 163 and 169 of 182.
+
+  Spikes are nearly solved; enemies are the next problem for the network alone.
+* **Both runs levelled off.** The training win rate of `mv_plain` rose from 0.71 at 6M steps to about 0.80 at 20M and stayed there. That of `mv` levelled off at about 0.975. More steps of the same training are unlikely to close the gap in plain play.
+
 ### Training throughput
 
 A profile of PPO on `v2_huge` showed most of the wall time going to level generation: a `v2_huge` level takes about two seconds to generate, and with `--num-levels 0` every reset generates one. Three changes remove that and other overheads without changing what is learned (a 20-update run gives the same returns to the last digit):
