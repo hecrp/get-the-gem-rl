@@ -162,9 +162,22 @@ With `min_w` and `min_h` set, every room still owns one screen-sized cell of the
 
 ![Eight rooms of varying size as the game draws them: dark rock around each box, corridors between doorways](../research_notes/rooms/example_varying.png)
 
-Generation is room by room: the next room's box is drawn, linked (doorway or hole) and the current room is built and checked by simulation. A room that cannot be built redraws only the next box (`BOX_TRIES`, 6), not the whole chain. In this mode the jump onto an exit ledge needs clearance only up to the ceiling, and the climb starts on real floor, never over the hole of a room entered from below. Fixed-size layouts keep their exact levels (a test pins one hash). In a probe of 32 seeds each, 8 rooms built 31 (`rooms_var_8`) and 32 (`rooms_var_8_hard`), with a median of 20 to 30 s per level; 15 rooms built only 14 of 32 at about 90 s each, so long chains of varying size are not yet practical.
+Generation is room by room: the next room's box is drawn, linked (doorway or hole) and the current room is built and checked by simulation. A room that cannot be built redraws only the next box (`BOX_TRIES`, 6), not the whole chain. In this mode the jump onto an exit ledge needs clearance only up to the ceiling, and the climb starts on real floor, never over the hole of a room entered from below. Fixed-size layouts keep their exact levels (a test pins one hash). In a probe of 32 seeds each, 8 rooms built 31 (`rooms_var_8`) and 32 (`rooms_var_8_hard`), with a median of 5 to 6 s per level; 15 rooms built only 12 to 14 of 32 at a median of about 21 s, so long chains of varying size are not yet practical. Two things made generation about four times faster: the level memoises its broad-phase queries, and this mode skips the exact (per-pixel) retry of the simulated check, which rescued no room in a probe (0 of 27). Fixed sizes keep the retry, so their levels do not change.
 
 Presets: `rooms_var_4`, `rooms_var_8`, `rooms_var_8_hard` (difficulty 0.8, hazards 0.7) and the training space `rooms_var_train` (1 to 8 rooms, difficulty 0.5–1, hazards 0.3–1, clock ×1.5).
+
+#### Enemies and lifts
+
+`enemies` and `lifts` (both in `[0, 1]`, default `0`) add [movers](engine.md#movers) to each room after it is built, before its simulated check:
+
+* **Enemies** (8×8 px) patrol a stretch of floor with clear space above (each stretch with probability `enemies`) or the top of a climb ledge at least 5 tiles wide without spikes (probability `enemies / 2`), at most `1 + round(2 * enemies)` per room, at ½ px per step, or 1 px with probability `difficulty`. Never on the exit ledge, and never near the room's entry or on the floor kept clear around it.
+* **Lifts** (24×6 px) rise and fall beside a climb ledge (the exit ledge first), with their top stop level with it, at ½ px per step, one per room with probability `lifts`, where a free column of the needed height exists. A one-way lift can never block a route, so it is only ever a shortcut.
+
+The check simulates the movers from step 0. Every round trip divides `MOVER_PERIOD` (384 steps) and a player can always wait safely at a room's entry, so a player arriving at any time can wait until the movers are where the check saw them: every level stays winnable. The search tells landings apart by position and by which quarter of the movers' common period they happen in. If neither of two placements passes, the room keeps its layout without movers. The step limit adds one full wait per room with movers. `metadata.stats` counts `enemies` and `lifts`, and the knobs are left out of the config at `0`, so earlier refs and hashes hold.
+
+Presets: `rooms_mv_4` and `rooms_mv_8` (enemies and lifts 0.5), `rooms_mv_8_hard` (difficulty 0.8, hazards 0.7, enemies 1, lifts 0.5), and the training space `rooms_mv_train` (1 to 8 rooms of varying size, difficulty 0.5–1, hazards 0.3–1, enemies and lifts 0–1, clock ×1.5). In a probe of 16 levels of 4 rooms (difficulty 0.7, hazards 0.5, enemies and lifts 0.7), all 16 built, at a median of 1.3 s, with about 4 enemies and 1 lift per level.
+
+![Eight rooms with enemies (purple) and a lift (orange top) as the game draws them](../research_notes/rooms/example_movers.png)
 
 The camera of every room-chain level, fixed or varying, stays on the screen cell of the room the player is in and jumps to the next one at the cell boundary (`game.camera.room_viewport`, used by `game.camera.viewport`, `Game.get_viewport`, the pygame FOLLOW view and the dashboard's follow camera). Other levels keep the follow camera. The grid observations of `rl.env` do not use the camera.
 

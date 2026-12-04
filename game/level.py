@@ -9,7 +9,7 @@ from pathlib import Path
 from .collision import overlaps
 from .constants import (EXIT_H, EXIT_W, GEM_SIZE, GRID_CELL, MAX_WORLD_H,
                         MAX_WORLD_W, PLAYER_H, PLAYER_W, TILE_SIZE)
-from .entities import Exit, Gem, Hazard, Platform, Rect
+from .entities import MOVER_KINDS, Exit, Gem, Hazard, Mover, Platform, Rect
 
 
 # Distinguish an omitted condition from an explicitly invalid None.
@@ -159,7 +159,7 @@ def _build_grid(width, height, solids, hazards):
                     cells[ry * gw + cx].append(i)
         return tuple(tuple(c) for c in cells)
 
-    return gw, gh, fill(solids), fill(hazards)
+    return gw, gh, fill(solids), fill(hazards), {}   # {}: memo of _indices_near
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +179,7 @@ class Level:
     tiles: tuple[str, ...] | None = field(default=None, compare=False, repr=False)
     _grid: tuple = field(default=(), compare=False, repr=False, hash=False)
     win_condition: str = field(default=_DEFAULT_WIN_CONDITION)
+    movers: tuple = ()                  # Mover: enemies and lifts, functions of the step
 
     def __post_init__(self):
         if self.win_condition is _DEFAULT_WIN_CONDITION:
@@ -247,6 +248,8 @@ class Level:
                p.x + p.w >= self.gem.x + self.gem.w and
                p.y + p.h >= self.gem.y + self.gem.h for p in self.platforms):
             raise ValueError('gem: fully contained in a platform')
+        object.__setattr__(self, 'movers', tuple(
+            _mover(m, self.width, self.height, f'movers[{i}]') for i, m in enumerate(self.movers)))
         object.__setattr__(self, '_grid',
                            _build_grid(self.width, self.height,
                                        self.platforms, self.hazards))
@@ -270,19 +273,23 @@ class Level:
         return deepcopy(self._extras)
 
     def _indices_near(self, x, y, w, h, slot):
-        gw, gh, solids, hazards = self._grid
-        cells = solids if slot == 2 else hazards
+        gw, gh, solids, hazards, memo = self._grid
         # A one-cell margin makes this a superset of every rectangle that could
         # overlap during axis resolution (snap-back is bounded by one cell).
         c0 = int(math.floor(x / GRID_CELL)) - 1
         c1 = int(math.ceil((x + w) / GRID_CELL)) - 1 + 1
         r0 = int(math.floor(y / GRID_CELL)) - 1
         r1 = int(math.ceil((y + h) / GRID_CELL)) - 1 + 1
-        seen = set()
-        for ry in range(max(0, r0), min(gh, r1 + 1)):
-            for cx in range(max(0, c0), min(gw, c1 + 1)):
-                seen.update(cells[ry * gw + cx])
-        return tuple(sorted(seen))
+        key = (slot, c0, c1, r0, r1)
+        hit = memo.get(key)
+        if hit is None:                 # the answer depends only on the cell range
+            cells = solids if slot == 2 else hazards
+            seen = set()
+            for ry in range(max(0, r0), min(gh, r1 + 1)):
+                for cx in range(max(0, c0), min(gw, c1 + 1)):
+                    seen.update(cells[ry * gw + cx])
+            hit = memo[key] = tuple(sorted(seen))
+        return hit
 
     def solids_near(self, x, y, w, h) -> tuple[int, ...]:
         """Ascending, deduplicated indices of platforms near (a margin around) the AABB."""
@@ -306,7 +313,7 @@ class Level:
                 raise ValueError('root: expected an object')
             known = {'width', 'height', 'player_spawn', 'gem', 'platforms',
                      'hazards', 'exit', 'version', 'name', 'metadata',
-                     'win_condition', 'tiles', 'tile_size', 'max_steps'}
+                     'win_condition', 'tiles', 'tile_size', 'max_steps', 'movers'}
             tiles = data.get('tiles')
             tile_size = data.get('tile_size')
             if tile_size is not None and tile_size != TILE_SIZE:
@@ -366,7 +373,8 @@ class Level:
                        _extras=extras,
                        max_steps=data.get('max_steps'),
                        tiles=tiles_tuple,
-                       win_condition=data.get('win_condition', _DEFAULT_WIN_CONDITION))
+                       win_condition=data.get('win_condition', _DEFAULT_WIN_CONDITION),
+                       movers=data.get('movers', ()))
         except KeyError as exc:
             raise ValueError(f'<dict>: {exc.args[0]}: required field missing') from exc
         except ValueError as exc:
@@ -436,9 +444,47 @@ def _level_to_dict(level: 'Level') -> dict:
                'metadata': level.metadata}
         if level.exit is not None:
             out['exit'] = [_num(level.exit.x), _num(level.exit.y)]
+    if level.movers:                    # absent otherwise: earlier hashes stay the same
+        out['movers'] = [_mover_dict(m) for m in level.movers]
     for key, value in level.extras.items():
         out.setdefault(key, value)
     return out
+
+
+def _mover_dict(m: Mover) -> dict:
+    out = {'kind': m.kind, 'from': [_num(m.x0), _num(m.y0)], 'to': [_num(m.x1), _num(m.y1)],
+           'size': [_num(m.w), _num(m.h)], 'speed': _num(m.speed)}
+    if m.phase:
+        out['phase'] = _num(m.phase)
+    return out
+
+
+def _mover(value, width, height, label) -> Mover:
+    """A Mover from a Mover or its dict form (``_mover_dict``), validated."""
+    if isinstance(value, dict):
+        try:
+            x0, y0 = _sequence(value['from'], 2, f'{label}.from')
+            x1, y1 = _sequence(value['to'], 2, f'{label}.to')
+            w, h = _sequence(value['size'], 2, f'{label}.size')
+            value = Mover(value['kind'], x0, y0, x1, y1, w, h,
+                          _number(value['speed'], f'{label}.speed'),
+                          _number(value.get('phase', 0), f'{label}.phase'))
+        except KeyError as exc:
+            raise ValueError(f'{label}: {exc.args[0]}: required field missing') from exc
+    if not isinstance(value, Mover):
+        raise ValueError(f'{label}: expected a mover object')
+    if value.kind not in MOVER_KINDS:
+        raise ValueError(f'{label}.kind: expected one of {MOVER_KINDS}')
+    if not (value.w > 0 and value.h > 0):
+        raise ValueError(f'{label}.size: expected positive width and height')
+    if not 0 < value.speed <= 4:
+        raise ValueError(f'{label}.speed: expected 0 < speed <= 4 px per step')
+    if value.x0 != value.x1 and value.y0 != value.y1:
+        raise ValueError(f'{label}: expected a horizontal or vertical path')
+    for x, y in ((value.x0, value.y0), (value.x1, value.y1)):
+        if not (0 <= x and 0 <= y and x + value.w <= width and y + value.h <= height):
+            raise ValueError(f'{label}: path outside world bounds')
+    return value
 
 
 def level_hash(level: 'Level') -> str:

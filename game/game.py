@@ -5,6 +5,7 @@ from .actions import Action, decode_action
 from .camera import viewport
 from .constants import DEFAULT_MAX_STEPS, FROM_LEVEL
 from .collision import overlaps
+from .entities import Rect
 from .level import Level
 from .player import Player
 from .state import GameSnapshot, GameState, StepResult
@@ -107,10 +108,17 @@ class Game:
         # Terminal no-op deliberately precedes even action validation.
         if not self.is_done:
             direction, jump = decode_action(action)
-            integrate(self.player, direction, jump, self.physics, self.level)
+            p, level = self.player, self.level
+            if level.movers:
+                t, feet, ride = self.step_count, p.y + p.h, self._riding()
+            integrate(p, direction, jump, self.physics, level)
+            if level.movers:
+                self._lifts(t, feet, ride)
             self.step_count += 1
-            if (self.player.y > self.level.height or
-                    any(overlaps(self.player, h) for h in self.level.hazards)):
+            if (p.y > level.height or
+                    any(overlaps(p, level.hazards[i])
+                        for i in level.hazards_near(p.x, p.y, p.w, p.h)) or
+                    (level.movers and self._enemy_hit())):
                 self.player.alive = False
             else:
                 self._collect_gem_if_present()
@@ -119,6 +127,55 @@ class Game:
                     self._timeout = True
         return StepResult(self.get_state(), self.is_done, self.is_won,
                           self.is_dead, self.is_timeout)
+
+    # -- movers (pure functions of step_count; see game.entities.Mover) -------
+    def _riding(self) -> int | None:
+        """Index of the lift the player stands on now (feet on its top)."""
+        p = self.player
+        if not p.grounded:
+            return None
+        feet = p.y + p.h
+        for i, m in enumerate(self.level.movers):
+            if m.kind == 'lift':
+                x, y = m.at(self.step_count)
+                if y == feet and p.x < x + m.w and p.x + p.w > x:
+                    return i
+        return None
+
+    def _lifts(self, t: int, feet: float, ride: int | None) -> None:
+        """After the static physics of step ``t``: land on a lift whose top the
+        feet crossed going down, or stay on the one ridden (it carries the
+        player) unless jumping. One-way: no push from below or the side, and
+        no landing where the player would overlap a solid."""
+        p, level = self.player, self.level
+        if p.vy < 0:
+            return
+        for i, m in enumerate(level.movers):
+            if m.kind != 'lift':
+                continue
+            x0, top0 = m.at(t)
+            x1, top1 = m.at(t + 1)
+            if not (p.x < x1 + m.w and p.x + p.w > x1):
+                continue
+            if i != ride and not (feet <= top0 and p.y + p.h >= top1):
+                continue
+            y = top1 - p.h
+            dx = x1 - x0 if i == ride else 0.0
+            for x in ((p.x + dx, p.x) if dx else (p.x,)):
+                x = min(max(x, 0.0), float(level.width - p.w))
+                if not any(overlaps(Rect(x, y, p.w, p.h), level.platforms[j])
+                           for j in level.solids_near(x, y, p.w, p.h)):
+                    p.x, p.y, p.vy, p.grounded = x, y, 0.0, True
+                    return
+
+    def _enemy_hit(self) -> bool:
+        p, t = self.player, self.step_count
+        for m in self.level.movers:
+            if m.kind == 'enemy':
+                x, y = m.at(t)
+                if p.x < x + m.w and p.x + p.w > x and p.y < y + m.h and p.y + p.h > y:
+                    return True
+        return False
 
     def _collect_gem_if_present(self) -> None:
         """Collect the gem once; it never returns inside an episode."""

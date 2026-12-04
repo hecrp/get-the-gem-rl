@@ -35,7 +35,7 @@ def test_resolves_win_condition_for_loader_and_direct_construction(
     assert loaded == direct
     assert loaded.win_condition == expected
     assert 'win_condition' not in loaded.extras
-    assert [f.name for f in fields(Level)][-1] == 'win_condition'
+    assert [f.name for f in fields(Level)][-2:] == ['win_condition', 'movers']
 
 
 @pytest.mark.parametrize('version', [-1, 0, 100, None, True, 1.0, '2'])

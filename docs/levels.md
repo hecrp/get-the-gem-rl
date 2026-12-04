@@ -73,7 +73,10 @@ Sizes are multiples of 8 between 240×160 and 1920×1280.
 | `tile_size` | — | — | opt. (only `8`) | `int` |
 | `max_steps` | opt. | opt. | opt. | `int \| null` |
 | `metadata` | opt. | opt. | opt. | object |
+| `movers` | opt. | opt. | opt. | `[{"kind", "from", "to", "size", "speed"[, "phase"]}, …]` |
 | *unknown keys* | — | — | — | kept in `Level.extras` |
+
+A mover is an enemy (`"kind": "enemy"`, deadly to touch) or a one-way lift (`"lift"`) moving back and forth from `from` to `to` (`[x, y]` top-left corners, horizontal or vertical) at `speed` px per step (at most 4), `phase` px into its trip at step 0; `size` is `[w, h]`. See [Engine](engine.md#movers).
 
 `win_condition` is `"gem"` or `"exit_with_gem"`; when omitted it is `exit_with_gem` if there is a door and `gem` otherwise.
 

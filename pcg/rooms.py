@@ -43,11 +43,13 @@ substream, so a level is always winnable when it is returned.
 from __future__ import annotations
 
 import heapq
+import math
 from dataclasses import asdict, dataclass, replace
 
 from game import Game, Level
 from game.actions import Action
 from game.constants import MAX_WORLD_H, MAX_WORLD_W, TILE_SIZE
+from game.entities import Mover
 from game.physics import PhysicsConfig
 
 from .jump_table import JumpTable, build_jump_table
@@ -62,6 +64,9 @@ UP_RISE = 4           # floor of the room above, in tiles above the ledge under 
 MIN_W, MIN_H = 18, 12  # smallest room box: a climb, a ceiling hole that overlaps the next room
 UP_ENTRY_W = 24       # smallest box of a room entered through a hole in its floor
 BOX_TRIES = 6         # redraws of the next room's box before a room of varying size fails
+ENEMY = (8, 8)        # enemy size in px
+LIFT = (24, 6)        # lift size in px (3 tiles wide)
+MOVER_PERIOD = 384    # every mover's round trip divides it (see _place_movers)
 
 
 class GenFail(Exception):
@@ -88,6 +93,8 @@ class RoomsConfig:
     clock: float = 1.0              # multiplies the estimated step limit (layout unchanged)
     min_w: int | None = None        # rooms of varying size: each room's box is drawn in
     min_h: int | None = None        # [min_w, room_w] x [min_h, room_h] inside its cell
+    enemies: float = 0.0            # patrolling enemies on the floor and on climb ledges; 0 = none
+    lifts: float = 0.0              # chance of a lift beside each room's exit ledge; 0 = none
 
     def __post_init__(self):
         if self.room_w < 20 or self.room_h < 16:
@@ -97,8 +104,9 @@ class RoomsConfig:
         if self.min_w is not None and not (MIN_W <= self.min_w <= self.room_w
                                            and MIN_H <= self.min_h <= self.room_h):
             raise ValueError(f'min_w, min_h: expected {MIN_W}..room_w and {MIN_H}..room_h')
-        if not 0 <= self.difficulty <= 1 or not 0 <= self.hazards <= 1 or not 0 <= self.up <= 1:
-            raise ValueError('difficulty, hazards, up: expected values in [0, 1]')
+        if not all(0 <= v <= 1 for v in (self.difficulty, self.hazards, self.up,
+                                         self.enemies, self.lifts)):
+            raise ValueError('difficulty, hazards, up, enemies, lifts: expected values in [0, 1]')
         if self.win_condition not in ('gem', 'exit_with_gem'):
             raise ValueError('win_condition: expected gem or exit_with_gem')
         if not self.clock > 0:
@@ -111,7 +119,8 @@ class RoomsConfig:
 
     def to_dict(self) -> dict:
         out = asdict(self)
-        for key, default in (('clock', 1.0), ('min_w', None), ('min_h', None)):
+        for key, default in (('clock', 1.0), ('min_w', None), ('min_h', None),
+                             ('enemies', 0.0), ('lifts', 0.0)):
             if out[key] == default:     # keeps the refs and hashes of earlier levels
                 del out[key]
         return out
@@ -144,9 +153,11 @@ class RoomsSpace:
     name: str = 'rooms_space'
     min_w: int | None = None
     min_h: int | None = None
+    enemies: tuple = (0.0, 0.0)
+    lifts: tuple = (0.0, 0.0)
 
     def __post_init__(self):
-        for lo, hi in (self.rooms, self.difficulty, self.hazards):
+        for lo, hi in (self.rooms, self.difficulty, self.hazards, self.enemies, self.lifts):
             if lo > hi:
                 raise ValueError('ranges: expected (lo, hi) with lo <= hi')
         self.draw(0)                    # validates the extremes through RoomsConfig
@@ -158,12 +169,15 @@ class RoomsSpace:
         return RoomsConfig(rooms=rng.rint(*self.rooms), difficulty=_q(rng, *self.difficulty),
                            hazards=_q(rng, *self.hazards), up=self.up, clock=self.clock,
                            win_condition=self.win_condition, name=self.name,
-                           min_w=self.min_w, min_h=self.min_h)
+                           min_w=self.min_w, min_h=self.min_h,
+                           enemies=_q(rng, *self.enemies) if self.enemies[1] else 0.0,
+                           lifts=_q(rng, *self.lifts) if self.lifts[1] else 0.0)
 
     def to_dict(self) -> dict:
         out = {k: list(v) if isinstance(v, tuple) else v for k, v in asdict(self).items()}
-        for key in ('min_w', 'min_h'):
-            if out[key] is None:        # keeps the refs of earlier spaces
+        for key, default in (('min_w', None), ('min_h', None), ('enemies', [0.0, 0.0]),
+                             ('lifts', [0.0, 0.0])):
+            if out[key] == default:     # keeps the refs of earlier spaces
                 del out[key]
         return out
 
@@ -274,7 +288,15 @@ def reachable(level: Level, goal_box=None, node_limit: int = 600, frame_skip: in
 
     start = sim.save_state()
     unit = 1 if exact else TILE_SIZE
-    seen = {(round(start.player_x / unit), round(start.player_y / unit))}
+    # With movers, a landing is also told apart by the quarter of the movers'
+    # common period it happens in (waiting for an enemy to pass is a route).
+    period = math.lcm(*(m.period() or 1 for m in level.movers)) if level.movers else 0
+
+    def key(p, t):
+        k = (round(p.x / unit), round(p.y / unit))
+        return k + ((t % period) * 4 // period,) if period else k
+
+    seen = {key(sim.player, 0)}
     heap, k = [(dist(sim.player), 0, start)], 1
     expanded = 0
     while heap and expanded < node_limit:
@@ -301,13 +323,117 @@ def reachable(level: Level, goal_box=None, node_limit: int = 600, frame_skip: in
                     break
             if sim.is_done or not p.grounded:
                 continue
-            key = (round(p.x / unit), round(p.y / unit))
-            if key in seen:
+            kk = key(p, sim.step_count)
+            if kk in seen:
                 continue
-            seen.add(key)
+            seen.add(kk)
             heapq.heappush(heap, (dist(p), k, sim.save_state()))
             k += 1
     return False
+
+
+# -- movers -------------------------------------------------------------------------
+
+def _place_movers(rng, cfg: RoomsConfig, room: Room, path: list, grid) -> list[Mover]:
+    """Enemies and a lift for one built room (its spikes already in ``grid``).
+
+    * Enemies patrol a stretch of floor or the top of a climb ledge, never the
+      exit ledge and never near the room's entry, so a player who has just
+      arrived can always wait there safely.
+    * A lift rises and falls beside a climb ledge (the exit ledge if there is
+      room), its top stop level with it: a shortcut, never a requirement (a
+      one-way platform cannot block).
+
+    Every round trip divides ``MOVER_PERIOD`` steps, so a player arriving at
+    any time can wait at the entry until the movers are where the simulated
+    check (which starts at step 0) saw them. Speeds of 1/2 or 1 px and ends on
+    whole pixels keep every position exact."""
+    T, D = TILE_SIZE, cfg.difficulty
+    r_top, r_bot, c_lo, c_hi = room.r0 + 1, room.r0 + room.h - 2, room.c0 + 1, room.c0 + room.w - 2
+    fl = r_bot + 1
+    ec, er = room.entry
+    k0, k1 = room.keep
+
+    def safe(c0, c1, r0, r1):
+        """The tile box stays clear of the entry and of the kept floor."""
+        near_entry = c0 <= ec + 5 and c1 >= ec - 4 and r0 <= er + 1 and r1 >= er - 3
+        return not near_entry and not (r1 >= fl - 2 and c0 <= k1 + 1 and c1 >= k0 - 1)
+
+    def lengths(span, speed):
+        """Patrol lengths in tiles that fit ``span`` and divide the period."""
+        return [n for n in (2, 3, 4, 6, 8, 12)
+                if n <= span and MOVER_PERIOD % round(2 * n * T / speed) == 0]
+
+    def patrol(kind, c0, c1, y, w, h, speed):
+        """A mover along tiles ``c0..c1`` (inclusive) at height ``y`` px."""
+        ns = lengths(c1 - c0 + 1 - w // T, speed)
+        if not ns:
+            return None
+        n = rng.choice(ns)
+        x0 = (c0 + rng.rint(0, c1 - c0 + 1 - w // T - n)) * T
+        steps = round(2 * n * T / speed)
+        return Mover(kind, x0, y, x0 + n * T, y, w, h, speed, rng.rint(0, steps - 1) * speed)
+
+    out = []
+    cap = 1 + round(2 * cfg.enemies)
+    if cfg.enemies > 0:
+        slots = []
+        # floor stretches: solid floor, nothing in the two rows above
+        runs, c = [], c_lo
+        while c <= c_hi:
+            if grid[fl][c] and not grid[fl - 1][c] and not grid[fl - 2][c] and safe(c, c, fl - 1, fl - 1):
+                c1 = c
+                while (c1 + 1 <= c_hi and grid[fl][c1 + 1] and not grid[fl - 1][c1 + 1]
+                       and not grid[fl - 2][c1 + 1] and safe(c1 + 1, c1 + 1, fl - 1, fl - 1)):
+                    c1 += 1
+                if c1 - c + 1 >= 4:
+                    runs.append((c, c1))
+                c = c1 + 1
+            else:
+                c += 1
+        for c0, c1 in runs:
+            if rng.chance(cfg.enemies):
+                slots.append((c0, c1, (fl - 1) * T))
+        # climb ledges, the take-off floor and the exit ledge excluded
+        for l in path[1:-1]:
+            if (l.c1 - l.c0 + 1 >= 5 and safe(l.c0, l.c1, l.r - 1, l.r - 1)
+                    and not any(grid[l.r - 1][c] for c in range(l.c0, l.c1 + 1))
+                    and rng.chance(0.5 * cfg.enemies)):
+                slots.append((l.c0, l.c1, (l.r - 1) * T))
+        rng.shuffle(slots)
+        for c0, c1, y in slots[:cap]:
+            speed = 1.0 if rng.chance(D) else 0.5
+            m = patrol('enemy', c0, c1, y + T - ENEMY[1], *ENEMY, speed)
+            if m:
+                out.append(m)
+    if cfg.lifts > 0 and len(path) > 1 and rng.chance(cfg.lifts):
+        # beside the exit ledge first, then beside the other climb ledges, top down
+        speed, lw = 0.5, LIFT[0] // T
+        spots = []
+        for l in sorted(path[1:], key=lambda l: (l is not path[-1], l.r)):
+            sides = [1, -1]
+            rng.shuffle(sides)
+            spots += [(l, side, rng.rint(1, 2)) for side in sides]
+        for t, side, gap in spots:
+            lc0 = t.c1 + 1 + gap if side > 0 else t.c0 - gap - lw
+            ns = [n for n in lengths(fl - 2 - t.r, speed) if n >= 3]
+            if lc0 < c_lo or lc0 + lw - 1 > c_hi or not ns:
+                continue
+            n = max(ns)
+            box = (lc0, lc0 + lw - 1, t.r - 3, t.r + n)
+            if not safe(*box) or any(grid[r][c] for r in range(box[2], box[3] + 1)
+                                     for c in range(box[0], box[1] + 1)):
+                continue
+            steps = round(2 * n * T / speed)
+            out.append(Mover('lift', lc0 * T, t.r * T, lc0 * T, (t.r + n) * T, *LIFT, speed,
+                             rng.rint(0, steps - 1) * speed))
+            break
+    return out
+
+
+def _wait(movers) -> int:
+    """Steps until the movers of a room repeat (0 without movers)."""
+    return math.lcm(*(m.period() for m in movers)) if movers else 0
 
 
 # -- the generator --------------------------------------------------------------
@@ -683,6 +809,8 @@ def _generate_once(seed: int, attempt: int, cfg: RoomsConfig, table: JumpTable) 
     def snapshot():
         return [bytearray(row) for row in grid], [bytearray(row) for row in reserved]
 
+    with_movers = cfg.enemies > 0 or cfg.lifts > 0
+
     def build_checked(i, room, tag):
         """Build room ``i`` and check by simulation that its entry reaches the
         next room (or the gem); ``room_tries`` layouts, else GenFail."""
@@ -700,16 +828,26 @@ def _generate_once(seed: int, attempt: int, cfg: RoomsConfig, table: JumpTable) 
                 ir0, ir1, ic0, ic1 = interior(rooms[i + 1])
                 box = (ic0 * TILE_SIZE, ir0 * TILE_SIZE, (ic1 + 1) * TILE_SIZE, (ir1 + 1) * TILE_SIZE)
                 gem = (ic1 - 1, ir0 + 1)
-            level = _emit(grid, room.entry, gem, None, 'gem', 99999, {})
-            if reachable(level, box, exact=False) or reachable(level, box):
-                return path, extra, spikes
+            # With movers: two placements, then the room without them (so a
+            # layout that only the movers spoil is not thrown away).
+            for m in ((0, 1, None) if with_movers else (None,)):
+                movers = [] if m is None else _place_movers(
+                    substream(seed, attempt, f'movers{i}.{tag}{t}.{m}'), cfg, room, path, grid)
+                if m is not None and not movers:
+                    continue
+                level = _emit(grid, room.entry, gem, None, 'gem', 99999, {}, movers=movers)
+                # The per-tile pass is never wrong when it says yes. The exact retry
+                # rescued no room of varying size in a probe (0 of 27), at 3/4 of the
+                # time, so that mode skips it; fixed sizes keep it (same levels).
+                if reachable(level, box, exact=False) or (not variable and reachable(level, box)):
+                    return path, extra, spikes, movers
             grid[:], reserved[:] = snap
         raise GenFail(f'room {i}: no valid layout in {cfg.room_tries} tries')
 
-    goal = None
+    goal, all_movers = None, []
     for i, room in enumerate(rooms):
         if not variable or i + 1 == len(rooms):
-            path, extra, spikes = build_checked(i, room, '' if not variable else 'last.')
+            path, extra, spikes, movers = build_checked(i, room, '' if not variable else 'last.')
         else:
             # Draw the next box, link it and build this room; a room that cannot be
             # built redraws only the next box (and its link), not the whole chain.
@@ -721,7 +859,7 @@ def _generate_once(seed: int, attempt: int, cfg: RoomsConfig, table: JumpTable) 
                 carve(nxt)
                 cor = connect(room, nxt, substream(seed, attempt, f'link{i}.{bt}'))
                 try:
-                    path, extra, spikes = build_checked(i, room, f'{bt}.')
+                    path, extra, spikes, movers = build_checked(i, room, f'{bt}.')
                 except GenFail:
                     grid[:], reserved[:] = snap
                     continue
@@ -734,6 +872,8 @@ def _generate_once(seed: int, attempt: int, cfg: RoomsConfig, table: JumpTable) 
         waypoints.append([[l.r, l.c0, l.c1] for l in path[1:]])
         n_dis += len(extra)
         n_spikes += len(spikes)
+        all_movers += movers
+        est += _wait(movers) // 16             # one full wait for the movers, in tiles of est
         pts = [(path[0].c0 if room is first else room.entry[0], path[0].r)] + [(l.mid, l.r) for l in path[1:]]
         est += sum(abs(a[0] - b[0]) + abs(a[1] - b[1]) for a, b in zip(pts, pts[1:])) + room.w // 2
 
@@ -759,8 +899,11 @@ def _generate_once(seed: int, attempt: int, cfg: RoomsConfig, table: JumpTable) 
             m['cell'] = [r.cx, r.cy, RW, RH]
         meta['dark'] = _dark(grid)
         meta['stats']['corridor_tiles'] = corridors
+    if with_movers:
+        meta['stats']['enemies'] = sum(m.kind == 'enemy' for m in all_movers)
+        meta['stats']['lifts'] = sum(m.kind == 'lift' for m in all_movers)
     return _emit(grid, first.entry, gem, door, cfg.win_condition, max_steps, meta,
-                 name=f'rooms-{seed}')
+                 name=f'rooms-{seed}', movers=all_movers)
 
 
 def _dark(grid) -> list[list[int]]:
@@ -798,7 +941,7 @@ def _dark(grid) -> list[list[int]]:
     return sorted([c * TILE_SIZE, r * TILE_SIZE, w * TILE_SIZE, h * TILE_SIZE] for c, r, w, h in rects)
 
 
-def _emit(grid, spawn, gem, door, win, max_steps, meta, name='rooms-check') -> Level:
+def _emit(grid, spawn, gem, door, win, max_steps, meta, name='rooms-check', movers=()) -> Level:
     rows = [''.join('.#^'[v] for v in row) for row in grid]
 
     def put(c, r, ch):
@@ -810,4 +953,5 @@ def _emit(grid, spawn, gem, door, win, max_steps, meta, name='rooms-check') -> L
     put(*gem, 'G')
     return Level.from_dict({'version': 3, 'name': name, 'tile_size': TILE_SIZE,
                             'win_condition': win, 'max_steps': max_steps,
-                            'tiles': rows, 'metadata': meta})
+                            'tiles': rows, 'metadata': meta,
+                            **({'movers': tuple(movers)} if movers else {})})

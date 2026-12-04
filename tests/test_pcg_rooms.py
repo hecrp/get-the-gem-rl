@@ -215,3 +215,59 @@ def test_varying_size_is_validated():
     with pytest.raises(ValueError):
         RoomsConfig(min_w=10, min_h=12)
     assert 'min_w' not in RoomsConfig().to_dict()
+
+
+@pytest.fixture(scope='module')
+def with_movers():
+    cfg = RoomsConfig(rooms=4, min_w=18, min_h=12, hazards=0.5, enemies=1.0, lifts=1.0)
+    return cfg, cfg.generate(3)
+
+
+def test_rooms_get_enemies_and_lifts_on_an_exact_common_period(with_movers):
+    from pcg.rooms import MOVER_PERIOD
+    cfg, level = with_movers
+    kinds = [m.kind for m in level.movers]
+    assert 'enemy' in kinds and 'lift' in kinds
+    stats = level.metadata['stats']
+    assert (stats['enemies'], stats['lifts']) == (kinds.count('enemy'), kinds.count('lift'))
+    for m in level.movers:
+        assert m.period() and MOVER_PERIOD % m.period() == 0
+        for t in range(0, m.period(), 7):
+            x, y = m.at(t)
+            assert x * 4 == int(x * 4) and y * 4 == int(y * 4)       # exact in floating point
+    assert level.max_steps > RoomsConfig(rooms=4, min_w=18, min_h=12, hazards=0.5).generate(3).max_steps \
+        or stats['enemies'] + stats['lifts'] == 0
+    ref = pcg_ref(3, cfg, "x")
+    assert ref['config']['enemies'] == 1.0
+    from rl.rollout import resolve_ref
+    assert level_hash(resolve_ref(ref)) == level_hash(level)
+    from game.level import Level
+    assert level_hash(Level.from_dict(level.to_dict())) == level_hash(level)
+
+
+def test_waiting_at_a_room_entry_is_always_safe(with_movers):
+    # The simulated check starts every room at step 0; a player arriving at any
+    # other time can wait at the entry until the movers repeat.
+    from game import Game
+    from pcg.rooms import MOVER_PERIOD
+    _, level = with_movers
+    for start in (0, 101):
+        for room in level.metadata['rooms']:
+            game = Game(level, max_steps=None)
+            game.reset()
+            x, feet = room['entry']
+            game.player.x, game.player.y = float(x), float(feet - game.player.h)
+            game.step_count = start
+            for _ in range(MOVER_PERIOD):
+                game.step(0)
+            assert game.player.alive
+
+
+def test_movers_are_off_by_default_and_validated():
+    assert 'enemies' not in RoomsConfig().to_dict() and 'lifts' not in RoomsConfig().to_dict()
+    assert not RoomsConfig(rooms=2, min_w=18, min_h=12).generate(1).movers
+    with pytest.raises(ValueError):
+        RoomsConfig(enemies=1.5)
+    space = ALL_PRESETS['rooms_mv_train']
+    assert 'enemies' in space.to_dict() and 'enemies' not in ALL_PRESETS['rooms_var_train'].to_dict()
+    assert len({space.draw(s).enemies for s in range(20)}) > 1

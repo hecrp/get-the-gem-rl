@@ -14,7 +14,8 @@ if TYPE_CHECKING:
     from game import Game
 
 from .palette import (BACKGROUND, CARRIED_GEM_OFFSET, DOOR_EDGE_WIDTH,  # noqa: F401
-                      DOOR_KEY_OFFSET, EXIT, EXIT_EDGE, EXIT_INTERIOR, GEM,
+                      DOOR_KEY_OFFSET, ENEMY, ENEMY_EYE, EXIT, EXIT_EDGE, EXIT_INTERIOR, GEM,
+                      LIFT, LIFT_TOP,
                       GEM_POLYGON, HAZARD, PLATFORM, PLATFORM_TOP, PLATFORM_TOP_H,
                       PLAYER, PLAYER_DEAD, PLAYER_SIZE, PLAYER_WON,
                       SMALL_GEM_POLYGON, SPIKE_PERIOD, VOID, spike_polygon)
@@ -137,6 +138,18 @@ class PygameRenderer:
                 pygame.draw.polygon(canvas, edge,
                                     _poly(SMALL_GEM_POLYGON, door.x + DOOR_KEY_OFFSET[0],
                                           door.y + DOOR_KEY_OFFSET[1]))
+        # Movers (enemies, lifts) at this step: game.entities.Mover.at
+        for m in getattr(level, 'movers', ()):
+            mx, my = m.at(state.step_count)
+            box = pygame.Rect(round_half_up(mx) - cam_x, round_half_up(my) - cam_y,
+                              round_half_up(m.w), round_half_up(m.h))
+            if m.kind == 'lift':
+                pygame.draw.rect(canvas, LIFT, box)
+                pygame.draw.rect(canvas, LIFT_TOP, (box.x, box.y, box.w, min(PLATFORM_TOP_H, box.h)))
+            else:
+                pygame.draw.rect(canvas, ENEMY, box)
+                for ex in (box.x + box.w // 4, box.x + box.w - box.w // 4 - 1):
+                    pygame.draw.rect(canvas, ENEMY_EYE, (ex, box.y + box.h // 3, 1, 2))
         if not state.gem_collected:
             x = round_half_up(state.gem_x) - cam_x
             y = round_half_up(state.gem_y) - cam_y

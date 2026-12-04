@@ -20,12 +20,17 @@ GEM = (91, 228, 233)
 EXIT = (116, 94, 160)
 EXIT_EDGE = (48, 39, 67)
 EXIT_INTERIOR = (217, 241, 226)
+ENEMY = (186, 104, 255)                     # movers: game.entities.Mover
+ENEMY_EYE = (255, 255, 255)
+LIFT = (96, 112, 150)
+LIFT_TOP = (236, 186, 92)
 
 COLORS = {
     'background': BACKGROUND, 'void': VOID, 'platform': PLATFORM,
     'platform_top': PLATFORM_TOP, 'player': PLAYER, 'player_dead': PLAYER_DEAD,
     'player_won': PLAYER_WON, 'hazard': HAZARD, 'gem': GEM, 'exit': EXIT,
     'exit_edge': EXIT_EDGE, 'exit_interior': EXIT_INTERIOR,
+    'enemy': ENEMY, 'enemy_eye': ENEMY_EYE, 'lift': LIFT, 'lift_top': LIFT_TOP,
 }
 
 # -- shape rules (pixels; offsets from the rounded top-left of the entity) -----

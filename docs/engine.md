@@ -146,9 +146,9 @@ Exact order of operations:
 
 1. **Terminal no-op**, before even validating the action: if `is_done`, return the current state untouched (no `step_count` increment, no flag change).
 2. `direction, jump = decode_action(action)`. An invalid action raises `ValueError`, only in an active episode.
-3. `integrate(...)`, see [below](#integration-and-collisions).
+3. `integrate(...)`, see [below](#integration-and-collisions). With movers, lifts then act (see [Movers](#movers)).
 4. `step_count += 1`.
-5. **Death**: if `player.y > level.height` or the player overlaps any hazard, `alive = False` and the remaining phases are skipped (death beats gem and victory in the same step).
+5. **Death**: if `player.y > level.height`, the player overlaps any hazard, or (with movers) an enemy, `alive = False` and the remaining phases are skipped (death beats gem and victory in the same step).
 6. If alive: collect the gem if overlapping it (once only), then check the win condition. If not won and `max_steps` is set and `step_count >= max_steps`, the episode times out.
 7. Return `StepResult(state, done, won, dead, timeout)`.
 
@@ -268,12 +268,22 @@ A frozen dataclass in `game/level.py`. Geometry is **immutable** and tuple-based
 | `max_steps` | `int \| None` | default `None` |
 | `tiles` | `tuple[str, ...] \| None` | set when loaded from tiles (v3) |
 | `win_condition` | `str` | `"gem"` or `"exit_with_gem"` |
+| `movers` | `tuple[Mover, ...]` | moving enemies and lifts (default `()`) |
 
 If `win_condition` is omitted it is resolved: `"gem"` when there is no door, `"exit_with_gem"` otherwise. Invalid levels raise `ValueError`: bad version, size not a multiple of 8 or out of range, unknown `win_condition`, `exit_with_gem` without a door, wrong gem/door hitbox, a door out of bounds or overlapping platforms/gem/hazards, a spawn out of bounds or overlapping platforms/hazards/gem, a gem fully inside a platform, or wrongly typed fields.
 
 The broad-phase is a uniform grid of `GRID_CELL = 32` cells built at construction. `solids_near(x, y, w, h)` and `hazards_near(x, y, w, h)` return ascending, deduplicated indices of a superset of anything that can overlap the queried rectangle.
 
 The file format is described in [Levels](levels.md).
+
+### Movers
+
+`game.entities.Mover(kind, x0, y0, x1, y1, w, h, speed, phase=0.0)` is a box that moves back and forth along a horizontal or vertical segment, from `(x0, y0)` to `(x1, y1)` (top-left corners), at `speed` px per step, `phase` px into its trip at step 0. Its position is a pure function of the step number (`Mover.at(t)`), so a mover has no state: snapshots, replays and `load_state` need nothing new, and two games at the same `step_count` see the same movers. `Mover.period()` is the number of steps of a round trip. Speeds and ends that are multiples of 1/4 px keep every position exact in floating point.
+
+* `kind="enemy"`: touching it kills, like a spike (`end_reason` `"hazard"`). The overlap is tested after the player has moved, against the enemy at the new `step_count`.
+* `kind="lift"`: a one-way platform. After the static physics of a step, a player falling or standing whose feet crossed the lift's top during the step lands on it. A player standing on a lift is carried with it, horizontally and vertically, until they jump. A lift never pushes from below or from the side, and never puts the player where it would overlap a solid, so it cannot crush or trap anyone.
+
+`Level.movers` holds them; it is serialised only when non-empty, so levels without movers keep their hashes.
 
 ## Serialisation, end reasons and replays
 

@@ -41,6 +41,16 @@ export function staticLayer(level) {
   return c;
 }
 
+/** Top-left of a mover after t steps (ping-pong; same arithmetic as Mover.at). */
+export function moverAt(m, t) {
+  const [x0, y0] = m.from, [x1, y1] = m.to;
+  const len = Math.abs(x1 - x0) + Math.abs(y1 - y0);
+  if (len === 0) return [x0, y0];
+  const s = ((m.phase || 0) + t * m.speed) % (2 * len);
+  const d = s <= len ? s : 2 * len - s;
+  return x1 !== x0 ? [x0 + (x1 > x0 ? d : -d), y0] : [x0, y0 + (y1 > y0 ? d : -d)];
+}
+
 /** Draw one frame exactly like PygameRenderer.draw. ``s`` = {x, y, flags}. */
 export function drawFrame(ctx, level, s, camX, camY, cw, ch) {
   const { css, shapes } = THEME;
@@ -60,6 +70,19 @@ export function drawFrame(ctx, level, s, camX, camY, cw, ch) {
     ctx.fillStyle = edge;
     strokeRect1(ctx, dx, dy, dw, dh);
     if (!opened) fillPolygon(ctx, shapes.small_gem_polygon, dx + shapes.door_key_offset[0], dy + shapes.door_key_offset[1]);
+  }
+  // Movers (enemies, lifts) at step s.t: the port of game.entities.Mover.at
+  for (const m of level.source?.movers || []) {
+    const [mx, my] = moverAt(m, s.t || 0);
+    const bx = roundHalfUp(mx) - camX, by = roundHalfUp(my) - camY, bw = roundHalfUp(m.size[0]), bh = roundHalfUp(m.size[1]);
+    if (m.kind === 'lift') {
+      ctx.fillStyle = css.lift; ctx.fillRect(bx, by, bw, bh);
+      ctx.fillStyle = css.lift_top; ctx.fillRect(bx, by, bw, Math.min(shapes.platform_top_h, bh));
+    } else {
+      ctx.fillStyle = css.enemy; ctx.fillRect(bx, by, bw, bh);
+      ctx.fillStyle = css.enemy_eye;
+      for (const ex of [bx + Math.floor(bw / 4), bx + bw - Math.floor(bw / 4) - 1]) ctx.fillRect(ex, by + Math.floor(bh / 3), 1, 2);
+    }
   }
   if (!collectedFlag) {
     ctx.fillStyle = css.gem;
@@ -105,6 +128,6 @@ export function drawTrail(ctx, xy, i, n, camX, camY, color) {
 export function frameCanvas(level, traj, i) {
   const c = document.createElement('canvas');
   c.width = level.width; c.height = level.height;
-  drawFrame(c.getContext('2d'), level, { x: traj.xy[2 * i], y: traj.xy[2 * i + 1], flags: traj.flags[i] }, 0, 0, c.width, c.height);
+  drawFrame(c.getContext('2d'), level, { x: traj.xy[2 * i], y: traj.xy[2 * i + 1], flags: traj.flags[i], t: i }, 0, 0, c.width, c.height);
   return c;
 }

@@ -35,6 +35,8 @@ With `obs_mode="grid"` (the default) the observation is a dict:
 
 With `coarse_view=True` (PPO flag `--coarse-view`), the grid has shape `(10, 21, 31)`. The first five channels retain single tiles for jump timing. The next five repeat the same features over a larger area. Each coarse cell marks features overlapping its 4 × 4 tile block. Both crops centre on the cell containing the player. At a world edge part of the view extends outside the map. During transfer from a local model, the additional input weights start at zero and train alongside the original weights.
 
+With `mover_view=True` (PPO flag `--mover-view`), four more channels follow the local and coarse crops, aligned with the local crop: `enemy` and `lift` mark the tiles a mover covers now, and `enemy_soon` and `lift_soon` the tiles it covers at any point in the next `MOVER_SOON` (16) steps, which shows where it is heading. A level without movers leaves them empty. When `--init-from` loads a model without them, their input weights start at zero, so the model starts out behaving as before.
+
 With `obs_mode="pixels"`, `grid` is replaced by `pixels`, a `(160, 240, 3)` frame:
 
 - `view="follow"`: camera on the player (partial observability).

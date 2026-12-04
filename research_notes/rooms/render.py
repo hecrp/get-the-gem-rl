@@ -60,3 +60,11 @@ def varying():
     draw_game(level, 'research_notes/rooms/example_varying.png')
     draw_game(level, 'research_notes/rooms/example_varying_screen.png', room=1)
     print('varying', level.metadata['stats'], [r['box'][2:] for r in level.metadata['rooms']])
+
+
+def movers():
+    from pcg import ALL_PRESETS
+    level = ALL_PRESETS['rooms_mv_8'].generate(5)
+    draw_game(level, 'research_notes/rooms/example_movers.png')
+    draw_game(level, 'research_notes/rooms/example_movers_room0.png', room=0)
+    print('movers', level.metadata['stats'])

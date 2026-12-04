@@ -29,10 +29,15 @@ BUILTIN_LEVELS = tuple(ROOT / 'levels' / f'level_{i:03d}.json' for i in range(1,
 SOLID, HAZARD, GEM, DOOR, OUTSIDE = range(5)
 GRID_CHANNELS = ('solid', 'hazard', 'gem', 'door', 'outside')
 COARSE_CELL_SIZE = 4 * TILE_SIZE
+# Mover channels (mover_view): enemies and lifts now, and MOVER_SOON steps
+# later, which shows which way each one moves (game.entities.Mover).
+MOVER_CHANNELS = ('enemy', 'lift', 'enemy_soon', 'lift_soon')
+MOVER_SOON = 16
 
 
-def grid_shape(coarse_view=False, size=(31, 21)):
-    return len(GRID_CHANNELS) * (2 if coarse_view else 1), size[1], size[0]
+def grid_shape(coarse_view=False, size=(31, 21), mover_view=False):
+    return (len(GRID_CHANNELS) * (2 if coarse_view else 1) + len(MOVER_CHANNELS) * mover_view,
+            size[1], size[0])
 
 
 # Vector observation layout (all float32).
@@ -244,6 +249,10 @@ class GemEnv(gym.Env):
     coarse_view:
         Append five more grid channels. Each cell covers a world-aligned
         block of 4 × 4 tiles, marked if any tile contains that feature.
+    mover_view:
+        Append ``MOVER_CHANNELS`` (after the coarse view): the tiles of the
+        local crop covered by an enemy or a lift now and ``MOVER_SOON`` engine
+        steps later. All zero on levels without movers.
     view:
         Pixel view for ``obs_mode="pixels"``: ``"follow"`` (240x160 window on
         the player, partial) or ``"full_small"`` (whole world on a 480x320
@@ -290,11 +299,14 @@ class GemEnv(gym.Env):
                  win_reward=1.0, gem_reward=0.0, death_penalty=0.0,
                  step_penalty=0.0, distance_shaping=0.0, max_steps=FROM_LEVEL,
                  shaping_gamma=None, coarse_view=False, bounded_goal=False, render_mode=None,
-                 level_cache_size=64, terminal_clock=False, respawn=None):
+                 level_cache_size=64, terminal_clock=False, respawn=None, mover_view=False):
         if obs_mode not in ('grid', 'pixels'):
             raise ValueError("obs_mode: expected 'grid' or 'pixels'")
         if coarse_view and obs_mode != 'grid':
             raise ValueError("coarse_view requires grid observations")
+        if mover_view and obs_mode != 'grid':
+            raise ValueError("mover_view requires grid observations")
+        self.mover_view = mover_view
         cols, rows = grid_size
         if cols < 1 or rows < 1 or cols % 2 == 0 or rows % 2 == 0:
             raise ValueError('grid_size: expected two positive odd integers')
@@ -340,7 +352,7 @@ class GemEnv(gym.Env):
 
         vec_space = spaces.Box(-MAX_SCREENS, MAX_SCREENS, (len(VEC_FIELDS),), np.float32)
         if obs_mode == 'grid':
-            image = spaces.Box(0, 1, grid_shape(coarse_view, self.grid_size), np.uint8)
+            image = spaces.Box(0, 1, grid_shape(coarse_view, self.grid_size, mover_view), np.uint8)
             self.observation_space = spaces.Dict({'grid': image, 'vec': vec_space})
         else:
             image = spaces.Box(0, 255, (SCREEN_HEIGHT, SCREEN_WIDTH, 3), np.uint8)
@@ -535,10 +547,31 @@ class GemEnv(gym.Env):
     def _grid(self) -> np.ndarray:
         centre = self._player_centre()
         local = self._crop(self._static[0], TILE_SIZE, *centre)
-        if len(self._static) == 1:
-            return local
-        coarse = self._crop(self._static[1], COARSE_CELL_SIZE, *centre)
-        return np.concatenate((local, coarse))
+        parts = [local]
+        if len(self._static) > 1:
+            parts.append(self._crop(self._static[1], COARSE_CELL_SIZE, *centre))
+        if self.mover_view:
+            parts.append(self._mover_crop(*centre))
+        return parts[0] if len(parts) == 1 else np.concatenate(parts)
+
+    def _mover_crop(self, px, py) -> np.ndarray:
+        """``MOVER_CHANNELS`` aligned with the local crop (see ``_crop``)."""
+        cols, rows = self.grid_size
+        pad_x, pad_y = self._pad
+        out = np.zeros((len(MOVER_CHANNELS), rows, cols), np.uint8)
+        pc, pr = int(px // TILE_SIZE), int(py // TILE_SIZE)
+        t = self.game.step_count
+        for m in self.level.movers:
+            base = 0 if m.kind == 'enemy' else 1
+            for ch, when in ((base, t), (base + 2, t + MOVER_SOON)):
+                x, y = m.at(when)
+                c0, c1 = int(x // TILE_SIZE), int(-(-(x + m.w) // TILE_SIZE)) - 1
+                r0, r1 = int(y // TILE_SIZE), int(-(-(y + m.h) // TILE_SIZE)) - 1
+                c0, c1 = max(c0 + pad_x - pc, 0), min(c1 + pad_x - pc, cols - 1)
+                r0, r1 = max(r0 + pad_y - pr, 0), min(r1 + pad_y - pr, rows - 1)
+                if c0 <= c1 and r0 <= r1:
+                    out[ch, r0:r1 + 1, c0:c1 + 1] = 1
+        return out
 
     def _crop(self, static, cell_size, px, py):
         cols, rows = self.grid_size

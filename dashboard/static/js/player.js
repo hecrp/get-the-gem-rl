@@ -245,7 +245,7 @@ export class ReplayPlayer {
     let cx = 0, cy = 0;
     if (this.cam === 'follow' && t.cam) { cx = t.cam[2 * i]; cy = t.cam[2 * i + 1]; }
     const ctx = this.ctx, cw = this.canvas.width, ch = this.canvas.height;
-    drawFrame(ctx, this.level, { x: t.xy[2 * i], y: t.xy[2 * i + 1], flags: t.flags[i] }, cx, cy, cw, ch);
+    drawFrame(ctx, this.level, { x: t.xy[2 * i], y: t.xy[2 * i + 1], flags: t.flags[i], t: i }, cx, cy, cw, ch);
     for (const g of this.ghosts) {
       const j = Math.min(i, g.traj.engine_steps);
       if (this.opts.trail) drawTrail(ctx, g.traj.xy, j, 90, cx, cy, g.color);

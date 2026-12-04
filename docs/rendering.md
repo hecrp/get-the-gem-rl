@@ -82,6 +82,10 @@ Constant colours, defined in `rendering/palette.py` (standard library only, so t
 | `EXIT` | `(116, 94, 160)` | **closed** door |
 | `EXIT_EDGE` | `(48, 39, 67)` | closed door border |
 | `EXIT_INTERIOR` | `(217, 241, 226)` | **open** door interior |
+| `ENEMY`, `ENEMY_EYE` | `(186, 104, 255)`, white | enemy body and its two eyes |
+| `LIFT`, `LIFT_TOP` | `(96, 112, 150)`, `(236, 186, 92)` | lift body and its top band |
+
+Movers are drawn in the dynamic layer at the state's `step_count` (the dashboard draws them at the frame index). The rock that `metadata["dark"]` lists, around rooms of varying size, is painted `VOID` in the static layer.
 
 Door semantics, which matter for visual observations:
 
