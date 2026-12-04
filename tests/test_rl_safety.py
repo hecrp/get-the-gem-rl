@@ -58,3 +58,27 @@ def test_wrapper_labels_every_step_and_ppo_trains_with_the_loss(tmp_path, monkey
     rows = [json.loads(x) for x in (tmp_path / 'runs' / 's' / 'metrics.jsonl').read_text().splitlines()]
     assert all('safety_critical' in r for r in rows)
 
+
+
+def test_labels_follow_enemies_in_time_on_gem_levels():
+    """An enemy walking into the player: only running ahead of it survives. Half a
+    period later the same place is safe except towards it. (Room chains are won by
+    the gem alone, which the search must not count as already held.)"""
+    from game.player import Player
+    from pcg.rooms import RoomsConfig
+    level = RoomsConfig(rooms=4, min_w=18, min_h=12, hazards=0.5,
+                        enemies=1.0, lifts=1.0).generate(3)
+    assert level.win_condition == 'gem'
+    m = next(m for m in level.movers if m.kind == 'enemy' and m.speed == 1.0)
+    left = min(m.x0, m.x1)
+    t = next(t for t in range(m.period()) if m.at(t)[0] == left and m.at(t + 1)[0] > left)
+    x, y = m.at(t)
+    h = Player(0, 0).h
+    sim = Game(level, max_steps=None)
+    touching = (x + m.w, y + m.h - h, 0.0, 0.0, True, t)
+    assert safe_actions(sim, touching, horizon=6, frame_skip=4) == [2, 5]
+    later = (x + m.w + 4, y + m.h - h, 0.0, 0.0, True, t + m.period() // 2)
+    assert safe_actions(sim, later, horizon=6, frame_skip=4) == [0, 1, 3, 4]
+    game = Game(level)
+    game.player.x, game.player.y = x + m.w + 4, y + m.h - h
+    assert danger_within_reach(game, 6, 4)

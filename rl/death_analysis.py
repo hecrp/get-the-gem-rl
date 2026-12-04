@@ -88,7 +88,7 @@ def episode(job):
         else:
             q = probs[mistake]
             taken, greedy = actions[mistake], int(q.argmax())
-            x, y, vx, vy, grounded = states[mistake]
+            x, y, vx, vy, grounded = states[mistake][:5]
             row['mistake'] = dict(
                 found=True, decisions_before_death=n - mistake, action=ACTIONS[taken],
                 prob=float(q[taken]), greedy=ACTIONS[greedy], greedy_safe=greedy in safe,

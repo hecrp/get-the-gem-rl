@@ -100,8 +100,9 @@ class PlaceNovelty(gym.Wrapper):
         n_vec = vec.shape[0] + (len(ODOMETRY_FIELDS) if odometry else 0)
         c, h, w = grid.shape
         k = len(GRID_CHANNELS)
-        self._door_ch = [GRID_CHANNELS.index('door') + i * k for i in range(c // k)]
-        self._gem_ch = [GRID_CHANNELS.index('gem') + i * k for i in range(c // k)]
+        views = len(env.unwrapped._cell_sizes)          # local (and coarse) crops
+        self._door_ch = [GRID_CHANNELS.index('door') + i * k for i in range(views)]
+        self._gem_ch = [GRID_CHANNELS.index('gem') + i * k for i in range(views)]
         n_map = 2 * int(explore_map) + 2 * int(landmarks)
         self.observation_space = spaces.Dict({
             'grid': spaces.Box(0, 1, (c + int(breadcrumbs) + n_map, h, w), np.uint8),

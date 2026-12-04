@@ -24,16 +24,20 @@ from game.player import Player
 
 
 def state_of(game):
+    """The player and the step number (movers are a function of it)."""
     p = game.player
-    return (p.x, p.y, p.vx, p.vy, p.grounded)
+    return (p.x, p.y, p.vx, p.vy, p.grounded, game.step_count)
 
 
 def _set(sim, state):
-    x, y, vx, vy, grounded = state
+    x, y, vx, vy, grounded, *t = state
     sim.player = Player(x, y, vx=vx, vy=vy, grounded=grounded)
     sim._won = sim._timeout = False
-    sim._gem_collected = True            # the gem never matters for survival
-    sim.step_count = 0
+    # The gem never matters for survival. With an exit, holding it lets the
+    # search end on a win at the exit; where the gem alone wins it must stay
+    # uncollected, or every step would count as a win.
+    sim._gem_collected = sim.level.win_condition != 'gem'
+    sim.step_count = t[0] if t else 0
 
 
 def _advance(sim, action, frame_skip):
@@ -44,7 +48,7 @@ def _advance(sim, action, frame_skip):
 
 
 def _key(state):
-    x, y, vx, vy, g = state
+    x, y, vx, vy, g = state[:5]          # the step number is fixed by the depth
     return (round(x), round(y), round(vx, 1), round(vy, 1), g)
 
 
@@ -82,17 +86,50 @@ def safe_actions(sim, state, horizon, frame_skip, budget=20000):
     return safe
 
 
+def _floored(level, x0, x1, feet):
+    """Solids between ``feet`` and the bottom of the world cover every column of
+    ``[x0, x1)``, so nothing there can fall out of the world."""
+    spans = sorted((level.platforms[i].x, level.platforms[i].x + level.platforms[i].w)
+                   for i in level.solids_near(x0, feet, x1 - x0, level.height - feet)
+                   if level.platforms[i].y + level.platforms[i].h > feet)
+    at = max(x0, 0.0)
+    for a, b in spans:
+        if a > at:
+            break
+        at = max(at, b)
+    return at >= min(x1, level.width)
+
+
 def danger_within_reach(game, horizon, frame_skip):
-    """A hazard or the bottom of the world could be touched within ``horizon``
-    decisions (bounds from the physics: run speed, jump and fall speed)."""
+    """A hazard, an enemy's path or the bottom of the world could be touched
+    within ``horizon`` decisions (bounds from the physics: run speed, jump and
+    fall speed)."""
     p, ph, level = game.player, game.physics, game.level
     frames = horizon * frame_skip
     dx = ph.move_speed * frames
     up = -ph.jump_velocity * frames
     down = ph.max_fall_speed * frames
-    if p.y + p.h + down >= level.height:
+    if p.y + p.h + down >= level.height and not _floored(level, p.x - dx, p.x + p.w + dx, p.y + p.h):
         return True
-    return bool(level.hazards_near(p.x - dx, p.y - up, p.w + 2 * dx, p.h + up + down))
+    if level.hazards_near(p.x - dx, p.y - up, p.w + 2 * dx, p.h + up + down):
+        return True
+    if not level.movers:
+        return False
+    # Enemies: the player's reach (a jump rises at most v^2/2g plus one step)
+    # against the stretch each enemy can cover in the same frames.
+    up = min(up, ph.jump_velocity ** 2 / (2 * ph.gravity) - ph.jump_velocity)
+    x0, x1, y0, y1 = p.x - dx, p.x + p.w + dx, p.y - up, p.y + p.h + down
+    t = game.step_count
+    for m in level.movers:
+        if m.kind != 'enemy':
+            continue
+        ex, ey = m.at(t)
+        reach = m.speed * frames
+        if (max(ex - reach, min(m.x0, m.x1)) < x1 and min(ex + reach, max(m.x0, m.x1)) + m.w > x0
+                and max(ey - reach, min(m.y0, m.y1)) < y1
+                and min(ey + reach, max(m.y0, m.y1)) + m.h > y0):
+            return True
+    return False
 
 
 class SafetyLabels(gym.Wrapper):

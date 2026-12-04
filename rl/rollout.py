@@ -60,6 +60,7 @@ class Policy:
                     bounded_goal=c.get('bounded_goal', False),
                     coarse_view=c.get('coarse_view', False),
                     mover_view=c.get('mover_view', False),
+                    enemy_ahead=c.get('enemy_ahead', False),
                     gem_reward=float(c.get('gem_reward', 0.0)),
                     win_reward=float(c.get('win_reward', 1.0)),
                     death_penalty=float(c.get('death_penalty', 0.0)),

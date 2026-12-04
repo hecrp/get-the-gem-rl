@@ -35,7 +35,7 @@ With `obs_mode="grid"` (the default) the observation is a dict:
 
 With `coarse_view=True` (PPO flag `--coarse-view`), the grid has shape `(10, 21, 31)`. The first five channels retain single tiles for jump timing. The next five repeat the same features over a larger area. Each coarse cell marks features overlapping its 4 × 4 tile block. Both crops centre on the cell containing the player. At a world edge part of the view extends outside the map. During transfer from a local model, the additional input weights start at zero and train alongside the original weights.
 
-With `mover_view=True` (PPO flag `--mover-view`), four more channels follow the local and coarse crops, aligned with the local crop: `enemy` and `lift` mark the tiles a mover covers now, and `enemy_soon` and `lift_soon` the tiles it covers at any point in the next `MOVER_SOON` (16) steps, which shows where it is heading. A level without movers leaves them empty. When `--init-from` loads a model without them, their input weights start at zero, so the model starts out behaving as before.
+With `mover_view=True` (PPO flag `--mover-view`), four more channels follow the local and coarse crops, aligned with the local crop: `enemy` and `lift` mark the tiles a mover covers now, and `enemy_soon` and `lift_soon` the tiles it covers `MOVER_SOON` (16) steps later, which shows where it is heading. A level without movers leaves them empty. With `enemy_ahead=True` as well (`--enemy-ahead`), two more channels mark the tiles each enemy covers `ENEMY_AHEAD` (8 and 32) steps later; a jump onto a ledge lasts about 20 to 36 steps. When `--init-from` loads a model without these channels, their input weights start at zero, so the model starts out behaving as before.
 
 With `obs_mode="pixels"`, `grid` is replaced by `pixels`, a `(160, 240, 3)` frame:
 
@@ -607,7 +607,7 @@ The policy has a single level of randomness everywhere. It would need to be prec
 
 ### Fatal-action labels from the simulator
 
-`rl/safety.py` labels, during training only, which actions are certainly fatal: after them, no action sequence survives the next `--safety-horizon` decisions (6). The search runs only when a hazard or the bottom of the world is within reach of the horizon.
+`rl/safety.py` labels, during training only, which actions are certainly fatal: after them, no action sequence survives the next `--safety-horizon` decisions (6). The search runs only when a hazard, the stretch an enemy can patrol in the same time, or a drop out of the world is within reach of the horizon. The search starts from the current step, so enemies and lifts are where they will really be. On levels won by the gem alone, the search treats the gem as not yet held; otherwise every step would count as a win and nothing would be labelled.
 
 `rl.ppo --safety-coef C` adds `-C·log(1 − P(fatal actions))` on the labelled decisions. This moves probability off those actions and leaves the policy's randomness unchanged everywhere else. About 1–3 % of decisions are labelled, and the policy already gives their fatal actions almost no probability on average. The mistakes found by `rl.death_analysis` are the rare exceptions, and the loss acts on exactly those. The search halves training throughput.
 
@@ -900,6 +900,8 @@ The parents were not run on `rooms_mv_4` and `rooms_mv_8_hard`. Their `rooms_8_m
   * `mv`: 159 of 163 and 169 of 182.
 
   Spikes are nearly solved; enemies are the next problem for the network alone.
+
+  Of the 210 enemy deaths of `mv_plain`, 79 % happen in the air and 78 % with the enemy below the player: it jumps and lands on one. 88 % are enemies patrolling at most 32 px, mostly on climb ledges, and 74 % move at the faster speed of 1 px per step. What the network gets wrong is the timing of a jump onto a ledge where an enemy patrols. It only sees the enemy now and 16 steps ahead, while such a jump lasts about 20 to 36 steps.
 * **Both runs levelled off.** The training win rate of `mv_plain` rose from 0.71 at 6M steps to about 0.80 at 20M and stayed there. That of `mv` levelled off at about 0.975. More steps of the same training are unlikely to close the gap in plain play.
 
 ### Training throughput

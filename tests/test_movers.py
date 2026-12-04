@@ -131,3 +131,36 @@ def test_the_mover_view_marks_enemies_and_lifts_now_and_soon():
     assert at(1, 96, 100) == 1 and at(3, 96, 100 - MOVER_SOON * 0.5) == 1
     plain = GemEnv(levels=box_level([]), mover_view=True)
     assert not plain.reset()[0]['grid'][-4:].any()
+
+
+def test_the_enemy_look_ahead_adds_later_enemy_positions():
+    from rl.env import ENEMY_AHEAD, GemEnv, grid_shape
+    level = box_level([{'kind': 'enemy', 'from': [40, 144], 'to': [200, 144], 'size': [8, 8], 'speed': 1},
+                       {'kind': 'lift', 'from': [96, 100], 'to': [96, 60], 'size': [24, 8], 'speed': 0.5}],
+                      spawn=(120, 136))
+    env = GemEnv(levels=level, mover_view=True, coarse_view=True, enemy_ahead=True)
+    grid = env.reset()[0]['grid']
+    assert grid.shape == grid_shape(True, (31, 21), True, True)
+    base = GemEnv(levels=level, mover_view=True, coarse_view=True).reset()[0]['grid']
+    assert (grid[:len(base)] == base).all()           # the same channels first
+    ahead = grid[len(base):]
+    assert len(ahead) == len(ENEMY_AHEAD) == len(grid) - len(base)
+    cols, rows = 31, 21
+    pc, pr = int((120 + 6) // 8), int((136 + 8) // 8)
+    for ch, d in enumerate(ENEMY_AHEAD):
+        x = 40 + d                                    # speed 1 from the left end
+        assert ahead[ch, int(144 // 8) + rows // 2 - pr, int(x // 8) + cols // 2 - pc] == 1
+        assert ahead[ch].sum() == (1 if x % 8 == 0 else 2)    # an 8 px enemy, no lift
+    with pytest.raises(ValueError):
+        GemEnv(levels=level, enemy_ahead=True)
+
+
+def test_landmarks_never_read_mover_channels_as_the_gem():
+    from rl.env import GemEnv
+    from rl.places import wrap_places
+    level = box_level([{'kind': 'enemy', 'from': [40, 144], 'to': [200, 144], 'size': [8, 8], 'speed': 1}],
+                      spawn=(120, 136))
+    for ahead in (False, True):
+        env = wrap_places(GemEnv(levels=level, mover_view=True, coarse_view=True, enemy_ahead=ahead),
+                          {'explore_map': True, 'landmarks': True})
+        assert env._gem_ch == [2, 7] and env._door_ch == [3, 8]

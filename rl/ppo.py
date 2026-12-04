@@ -353,6 +353,8 @@ def parse_args(argv=None):
     env.add_argument('--death-penalty', type=float, default=0.0)
     env.add_argument('--mover-view', action='store_true',
                      help='four more grid channels: enemies and lifts now and soon (rl.env MOVER_CHANNELS)')
+    env.add_argument('--enemy-ahead', action='store_true',
+                     help='with --mover-view, enemies further ahead in time (rl.env ENEMY_AHEAD)')
     env.add_argument('--room-respawn', action='store_true',
                      help='in room-chain levels a death puts the player back at its room entry (same clock)')
     env.add_argument('--step-penalty', type=float, default=0.0)
@@ -662,7 +664,7 @@ def train(args):
                         'bounded_goal': False, 'start_curriculum': False, 'detach_critic': False, 'mix_preset': None,
                         'recurrent': False, 'compact_encoder': False, 'sequence_length': 16,
                         'mix_envs': None, 'mix_level_cache': None, 'plr': False, 'safety_coef': 0.0, 'safety_horizon': 6,
-                        'rnd_coef': 0., 'rnd_gamma': .99, 'room_respawn': False, 'mover_view': False,
+                        'rnd_coef': 0., 'rnd_gamma': .99, 'room_respawn': False, 'mover_view': False, 'enemy_ahead': False,
                         **resume_ckpt['config']}
         for key, value in saved_config.items():
             if key.startswith('_'):
@@ -710,10 +712,14 @@ def train(args):
         new_movers = getattr(args, 'mover_view', False) and not parent_config.get('mover_view', False)
         if new_coarse and new_movers:
             raise SystemExit('--init-from: add the coarse view and the mover view in separate runs')
-        if new_movers:      # after the local and coarse views, before the place channels
-            from .env import MOVER_CHANNELS
+        new_ahead = getattr(args, 'enemy_ahead', False) and not parent_config.get('enemy_ahead', False)
+        if new_movers or new_ahead:  # after the local and coarse views, before the place channels
+            from .env import ENEMY_AHEAD, MOVER_CHANNELS
             at = len(GRID_CHANNELS) * (2 if getattr(args, 'coarse_view', False) else 1)
-            agent.initialise_from(initial_weights, insert_at=at, insert=len(MOVER_CHANNELS))
+            if not new_movers:
+                at += len(MOVER_CHANNELS)
+            agent.initialise_from(initial_weights, insert_at=at,
+                                  insert=len(MOVER_CHANNELS) * new_movers + len(ENEMY_AHEAD) * new_ahead)
         else:
             agent.initialise_from(initial_weights, insert_at=len(GRID_CHANNELS),
                                   insert=len(GRID_CHANNELS) if new_coarse else 0)

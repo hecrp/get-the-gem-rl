@@ -30,6 +30,7 @@ def make_env(args, source, index=0, demos=None, safety=False):
                  bounded_goal=getattr(args, 'bounded_goal', False),
                  coarse_view=getattr(args, 'coarse_view', False),
                  mover_view=getattr(args, 'mover_view', False),
+                 enemy_ahead=getattr(args, 'enemy_ahead', False),
                  gem_reward=args.gem_reward, death_penalty=args.death_penalty,
                  win_reward=getattr(args, 'win_reward', 1.0),
                  step_penalty=args.step_penalty, goal_vector=not args.no_goal_vector,
