@@ -49,7 +49,8 @@ def test_wrapper_labels_every_step_and_ppo_trains_with_the_loss(tmp_path, monkey
             break
     monkeypatch.setattr(ppo, 'ROOT', tmp_path)
     args = ppo.parse_args(['--preset', 'tiny', '--num-levels', '4', '--eval-levels', '2',
-                           '--safety-coef', '1', '--safety-horizon', '4', '--recurrent',
+                           '--safety-coef', '1', '--safety-horizon', '4', '--safety-steps', '256',
+                           '--recurrent',
                            '--total-steps', '256', '--num-envs', '4', '--num-steps', '32',
                            '--minibatches', '2', '--epochs', '1', '--eval-every', '0',
                            '--eval-episodes', '2', '--eval-envs', '2', '--log-every', '1',
@@ -57,6 +58,47 @@ def test_wrapper_labels_every_step_and_ppo_trains_with_the_loss(tmp_path, monkey
     ppo.train(args)
     rows = [json.loads(x) for x in (tmp_path / 'runs' / 's' / 'metrics.jsonl').read_text().splitlines()]
     assert all('safety_critical' in r for r in rows)
+    assert [r['safety_coef'] for r in rows] == [1.0, 0.5]     # annealed over the 2 updates of 128 steps
+
+
+def test_labelling_can_be_switched_off():
+    from rl.env import GemEnv
+    env = SafetyLabels(GemEnv(levels=[_level_with_spikes()]), horizon=4)
+    env.reset(seed=0)
+    searches = env.searches
+    env.set_labelling(False)
+    for _ in range(50):
+        *_, term, trunc, info = env.step(env.action_space.sample())
+        assert not info['fatal'].any()
+        if term or trunc:
+            break
+    assert env.searches == searches
+
+
+def test_ppo_stops_the_search_once_the_safety_weight_is_zero(tmp_path, monkeypatch):
+    from rl import ppo, safety
+    calls = []
+    monkeypatch.setattr(safety.SafetyLabels, 'set_labelling',
+                        lambda self, on: calls.append(on) or setattr(self, 'labelling', on))
+    monkeypatch.setattr(ppo, 'ROOT', tmp_path)
+    args = ppo.parse_args(['--preset', 'tiny', '--num-levels', '4', '--eval-levels', '2',
+                           '--safety-coef', '1', '--safety-horizon', '4', '--safety-steps', '128',
+                           '--total-steps', '384', '--num-envs', '4', '--num-steps', '32',
+                           '--minibatches', '2', '--epochs', '1', '--eval-every', '0',
+                           '--eval-episodes', '2', '--eval-envs', '2', '--log-every', '1',
+                           '--device', 'cpu', '--threads', '1', '--name', 'off'])
+    ppo.train(args)
+    rows = [json.loads(x) for x in (tmp_path / 'runs' / 'off' / 'metrics.jsonl').read_text().splitlines()]
+    assert [r['safety_coef'] for r in rows] == [1.0, 0.0, 0.0]
+    assert calls == [False] * 4                 # once, in each of the 4 in-process environments
+
+
+def test_safety_weight_is_constant_or_annealed_to_zero():
+    from types import SimpleNamespace
+    from rl.ppo import safety_weight
+    assert safety_weight(SimpleNamespace(safety_coef=0.5, safety_steps=0), 10**9) == 0.5
+    annealed = SimpleNamespace(safety_coef=0.5, safety_steps=1000)
+    assert [safety_weight(annealed, n) for n in (0, 500, 1000, 2000)] == [0.5, 0.25, 0.0, 0.0]
 
 
 

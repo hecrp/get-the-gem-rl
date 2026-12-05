@@ -136,14 +136,19 @@ class SafetyLabels(gym.Wrapper):
     def __init__(self, env, horizon=6):
         super().__init__(env)
         self.horizon = horizon
+        self.labelling = True
         self._sim = None
         self.searches = 0
+
+    def set_labelling(self, on):
+        """Turn the search off (every label then marks nothing fatal) or back on."""
+        self.labelling = bool(on)
 
     def _label(self, info):
         mask = np.zeros(6, np.uint8)
         base = self.env.unwrapped
         game = base.game
-        if not game.is_done and danger_within_reach(game, self.horizon, base.frame_skip):
+        if self.labelling and not game.is_done and danger_within_reach(game, self.horizon, base.frame_skip):
             if self._sim is None or self._sim.level is not game.level:
                 self._sim = Game(game.level, max_steps=None)
             self.searches += 1

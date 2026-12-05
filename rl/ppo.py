@@ -201,6 +201,14 @@ def level_source(args, test=False):
     return LevelDistribution(PRESETS[args.preset], args.start_seed, args.num_levels)
 
 
+def safety_weight(args, steps_done):
+    """Weight of the safety loss after ``steps_done`` env steps: ``--safety-coef``,
+    annealed linearly to 0 over ``--safety-steps`` when that is set."""
+    coef = getattr(args, 'safety_coef', 0.0)
+    span = getattr(args, 'safety_steps', 0)
+    return coef * max(0.0, 1.0 - steps_done / span) if span else coef
+
+
 def make_vec_env(levels, n, args, *, secondary=None, demos=None, workers=0, safety=False):
     """``n`` environments (see ``rl.vec``); ``workers`` > 1 steps them in that many
     processes; ``safety`` adds fatal-action labels (``rl.safety``) to the infos."""
@@ -406,6 +414,8 @@ def parse_args(argv=None):
                      help='auxiliary loss on simulator-labelled fatal actions (rl.safety); 0 = off')
     ppo.add_argument('--safety-horizon', type=int, default=6,
                      help='decisions an action must leave survivable to count as safe')
+    ppo.add_argument('--safety-steps', type=int, default=0,
+                     help='anneal the safety weight linearly to 0 over this many env steps (0 = constant)')
     ppo.add_argument('--env-workers', type=int, default=0,
                      help='step the training environments in this many processes (0 = in-process)')
     ppo.add_argument('--total-steps', type=int, default=2_000_000, help='env steps')
@@ -664,6 +674,7 @@ def train(args):
                         'bounded_goal': False, 'start_curriculum': False, 'detach_critic': False, 'mix_preset': None,
                         'recurrent': False, 'compact_encoder': False, 'sequence_length': 16,
                         'mix_envs': None, 'mix_level_cache': None, 'plr': False, 'safety_coef': 0.0, 'safety_horizon': 6,
+                        'safety_steps': 0,
                         'rnd_coef': 0., 'rnd_gamma': .99, 'room_respawn': False, 'mover_view': False, 'enemy_ahead': False,
                         **resume_ckpt['config']}
         for key, value in saved_config.items():
@@ -840,6 +851,7 @@ def train(args):
     if resume_ckpt is not None and 'rng' in resume_ckpt:
         _set_rng_state(resume_ckpt['rng'])
     grid, vec = to_tensors(obs, 'cpu')
+    labelling = True                              # the safety search runs in the environments
     if safety:
         fatal = torch.as_tensor(reset_info['fatal'] > 0)
         safety_stats = [0.0, 0.0, 0]              # critical decisions, P(fatal) on them, minibatches
@@ -919,6 +931,10 @@ def train(args):
                 kick_coef = args.kickstart_coef
                 if args.kickstart_steps:
                     kick_coef *= max(0.0, 1.0 - (update - 1) * batch / args.kickstart_steps)
+            safety_coef = safety_weight(args, (update - 1) * batch)
+            if safety and labelling and safety_coef == 0:
+                envs.call('set_labelling', False)       # the search costs time and no longer counts
+                labelling = False
             if replay is not None:
                 if update > start_update + 1:
                     envs.call('set_level_weights', replay.weights())
@@ -1053,7 +1069,7 @@ def train(args):
                         if critical.any():
                             lp = torch.log_softmax(agent.actor(z[critical]), -1)
                             p_fatal = (lp.exp() * f[critical]).sum(-1).clamp(max=1 - 1e-6)
-                            loss = loss - args.safety_coef * torch.log1p(-p_fatal).mean()
+                            loss = loss - safety_coef * torch.log1p(-p_fatal).mean()
                             safety_stats[1] += p_fatal.mean().item()
                             safety_stats[2] += 1
                     if warming:
@@ -1099,7 +1115,7 @@ def train(args):
                          f' gems_seen {total_gem_events}' if recent_places else '')
                       + (f' kick {kick_coef:.3f}/{kick_kl.item():.3f}' if kick_kl is not None else '')
                       + (f' fatal {safety_stats[0]:.3f}/{safety_stats[1] / max(1, safety_stats[2]):.3f}'
-                         if safety else '')
+                         f' safety {safety_coef:.3f}' if safety else '')
                       + (' warmup' if warming else '')
                       + (f' eval {eval_train}/{eval_test}' if eval_train != '' else ''),
                       flush=True)
@@ -1119,7 +1135,7 @@ def train(args):
                 if replay is not None:
                     rec.update(plr=replay.stats())
                 if safety:
-                    rec.update(safety_critical=safety_stats[0],
+                    rec.update(safety_critical=safety_stats[0], safety_coef=safety_coef,
                                safety_p_fatal=safety_stats[1] / max(1, safety_stats[2]))
                 if isinstance(training_levels, DoorLayoutSampler):
                     rec.update(route_starts=training_levels.route_count, total_starts=training_levels.total_count)
