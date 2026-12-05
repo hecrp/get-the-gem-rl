@@ -609,7 +609,7 @@ The policy has a single level of randomness everywhere. It would need to be prec
 
 `rl/safety.py` labels, during training only, which actions are certainly fatal: after them, no action sequence survives the next `--safety-horizon` decisions (6). The search runs only when a hazard, the stretch an enemy can patrol in the same time, or a drop out of the world is within reach of the horizon. The search starts from the current step, so enemies and lifts are where they will really be. On levels won by the gem alone, the search treats the gem as not yet held; otherwise every step would count as a win and nothing would be labelled.
 
-`rl.ppo --safety-coef C` adds `-C·log(1 − P(fatal actions))` on the labelled decisions. This moves probability off those actions and leaves the policy's randomness unchanged everywhere else. About 1–3 % of decisions are labelled, and the policy already gives their fatal actions almost no probability on average. The mistakes found by `rl.death_analysis` are the rare exceptions, and the loss acts on exactly those. The search halves training throughput.
+`rl.ppo --safety-coef C` adds `-C·log(1 − P(fatal actions))` on the labelled decisions. This moves probability off those actions and leaves the policy's randomness unchanged everywhere else. About 1–3 % of decisions are labelled, and the policy already gives their fatal actions almost no probability on average. The mistakes found by `rl.death_analysis` are the rare exceptions, and the loss acts on exactly those. The search halves training throughput. `--safety-steps N` anneals the weight linearly to 0 over the first `N` environment steps. Once the weight reaches 0 the environments stop searching (`SafetyLabels.set_labelling(False)`), so the rest of the run trains at full speed.
 
 Run `runs/ppo_safety_20261201`: two arms with the configuration of `ppo_plr_20261201/uniform`, which is their matched control. One adds `--safety-coef 0.5`; the other adds `--death-penalty 2`.
 
@@ -933,6 +933,64 @@ Win rate on the same 256 dev seeds, plain play / room respawn:
 * **Plain-play deaths are not sampling noise.** The same `mv_plain` model with greedy actions (T = 0) wins 43.4 % on `rooms_mv_8`, against 58.2 % at T = 1 (paired +16/−52, p ≈ 10⁻⁵). At T = 0.5 it wins 52.0 %. On `rooms_mv_8_hard`, T = 0 gives 46.1 % against 41.0 %, which is not significant. Sampling gets the network out of places where its greedy action loops until time runs out: 17 and 21 timeouts at T = 0, against 7.
 
 The best network alone on enemies is now `ahead_safe`: 65.6 % on `rooms_mv_8` and 49.6 % on `rooms_mv_8_hard`. Its caution costs time, which goes against the speedrun goal. The next step is a lighter or annealed safety coefficient, or more time pressure in training.
+
+#### Safety without caution
+
+Three more arms repeat `ahead_safe` with one change each (`runs/ppo_rooms_safe_20261205/queue.sh`, 5 h side by side, then 2.5 h of evaluations):
+
+* `safe_low` uses a lighter weight, `--safety-coef 0.15`.
+* `safe_anneal` starts at 0.5 and anneals the weight linearly to 0 over the 20M steps (`--safety-steps 20000000`).
+* `safe_clock` keeps 0.5 and adds `--terminal-clock`. Running out of time then ends the episode as a loss for the value targets, instead of a truncation that bootstraps. Until now a timeout cost the network nothing but the discount. It sees the time left in its vector input.
+
+Win rate on the same 256 dev seeds, plain play / room respawn. `ctl` and `ahead_safe` are from the previous table.
+
+| Preset | `ctl` | `ahead_safe` | `safe_low` | `safe_anneal` | `safe_clock` |
+|---|---|---|---|---|---|
+| `rooms_mv_4` | 76.5 / 91.4 % | 78.0 / 80.0 % | 79.6 / 82.4 % | 77.3 / 85.1 % | 80.8 / 83.9 % |
+| `rooms_mv_8` | 59.0 / 81.6 % | 65.6 / 72.1 % | 58.6 / 68.9 % | **69.3** / 77.0 % | 63.9 / 73.4 % |
+| `rooms_mv_8_hard` | 48.8 / 73.8 % | 49.6 / 58.6 % | 51.2 / 61.7 % | **52.7** / 68.4 % | 52.7 / 64.1 % |
+| `rooms_var_8` | 97.5 / 98.0 % | 96.7 / 96.7 % | 95.9 / 96.7 % | 98.8 / 98.8 % | 97.5 / 98.0 % |
+| `rooms_8_max` | 86.7 / 94.1 % | 87.5 / 89.1 % | 89.8 / 92.2 % | 88.3 / 91.0 % | 88.7 / 90.2 % |
+
+* **Annealing is the best way to use the labels.**
+  * In plain play, `safe_anneal` is the first arm with a significant gain over `ctl` on `rooms_mv_8`: +10.3 points, paired +46/−21 (p = 0.003). Over `ahead_safe` it is +3.7 (+34/−25, p = 0.30).
+  * It dies 39 and 86 times on the two eight-room mover presets, against 89 and 124 for `ctl`. It times out 36 and 35 times, against 55 and 66 for `ahead_safe`.
+  * It also wins faster than `ahead_safe`: the median winning episode on `rooms_mv_8` is 1,415 frames, against 1,452.
+* **It recovers part of the respawn loss, not all of it.** With respawn, `safe_anneal` gains 4.9 and 9.8 points over `ahead_safe` on the eight-room mover presets (p = 0.05 and 8·10⁻⁴). It still stays 4.6 and 5.4 points below `ctl`. Some of the caution outlives the loss.
+* **A terminal clock adds little.** `safe_clock` times out about as often as `ahead_safe` (50 against 55 and 66 on the eight-room presets). Its gains are not significant in plain play; with respawn it gains 5.5 points on `rooms_mv_8_hard` (p = 0.04). The value of the time left is a weak signal next to the safety loss.
+* **A light constant weight is the worst of both.** `safe_low` dies more than `ahead_safe` and times out almost as often. On `rooms_mv_8` it falls back to the level of `ctl`.
+
+The best network alone on enemies is now `safe_anneal`: 69.3 % on `rooms_mv_8` and 52.7 % on `rooms_mv_8_hard`. That is up from 58.2 % and 41.0 % for `mv_plain`, its starting point.
+
+#### Turning safety off earlier
+
+If the caution comes from the loss acting until the end of training, the weight should reach 0 sooner. Three arms repeat `safe_anneal` with a shorter anneal (`runs/ppo_rooms_anneal_20261205/queue.sh`, 4.4 h side by side, then 2.4 h of evaluations):
+
+* `anneal10` anneals 0.5 to 0 over 10M steps.
+* `anneal5` anneals 0.5 to 0 over 5M steps.
+* `anneal10_hi` anneals 1.0 to 0 over 10M steps.
+
+All three then train without the loss for the rest of the 20M steps. The labelling search stops at that point, which is why training took 4.4 h instead of 5 h.
+
+Win rate on the same 256 dev seeds, plain play / room respawn. `ctl` and `safe_anneal` are from the previous tables.
+
+| Preset | `ctl` | `safe_anneal` | `anneal5` | `anneal10` | `anneal10_hi` |
+|---|---|---|---|---|---|
+| `rooms_mv_4` | 76.5 / 91.4 % | 77.3 / 85.1 % | 78.0 / 88.2 % | 83.1 / 89.0 % | **83.1 / 92.2 %** |
+| `rooms_mv_8` | 59.0 / 81.6 % | **69.3** / 77.0 % | 61.5 / 80.7 % | 66.8 / **82.4 %** | 66.4 / 81.6 % |
+| `rooms_mv_8_hard` | 48.8 / 73.8 % | 52.7 / 68.4 % | 44.9 / 70.3 % | 52.0 / 75.4 % | **53.1 / 79.7 %** |
+| `rooms_var_8` | 97.5 / 98.0 % | 98.8 / 98.8 % | 96.7 / 97.1 % | 98.0 / 98.0 % | 98.0 / 98.4 % |
+| `rooms_8_max` | 86.7 / 94.1 % | 88.3 / 91.0 % | 90.2 / 94.5 % | 91.8 / 98.0 % | **94.1** / 96.5 % |
+
+* **Ten million steps of safety keep the plain-play gain and lose nothing with respawn.**
+  * In plain play, `anneal10` and `anneal10_hi` are level with `safe_anneal` on the eight-room mover presets (all paired p ≥ 0.44).
+  * Both beat `ctl` on `rooms_mv_8`: +7.8 and +7.4 points (p = 0.03 for each). `anneal10_hi` also beats it on `rooms_mv_4` (+6.6, p = 0.008) and `rooms_8_max` (+7.4, p = 3·10⁻⁴).
+  * With respawn they no longer fall behind `ctl`. `anneal10_hi` is 5.9 points above it on `rooms_mv_8_hard` (+28/−13, p = 0.03), and 11.3 points above `safe_anneal` there (p = 2·10⁻⁵).
+* **The caution is gone, and so are the extra timeouts.** In plain play on the two eight-room mover presets, `anneal10` times out 10 and 15 times and `anneal10_hi` 15 and 11, close to `ctl` (11 and 7) and far below `safe_anneal` (36 and 35). They die more than `safe_anneal`, 71 and 108 times for `anneal10` against 39 and 86, but fewer than `ctl`, and they win as often. The median winning episode on `rooms_mv_8` is 1,368 frames for `anneal10`, against 1,415 for `safe_anneal` and 1,402 for `ctl`.
+* **Five million steps is too short.** `anneal5` loses what the labels gave: 61.5 % on `rooms_mv_8` and 44.9 % on `rooms_mv_8_hard`, 7.1 points below `anneal10` there (p = 0.04).
+* **A higher starting weight does not hurt.** `anneal10_hi` and `anneal10` are level in plain play. With respawn, `anneal10_hi` is ahead on `rooms_mv_8_hard`, by 4.3 points, but the difference is not significant (p = 0.12).
+
+The best network alone on enemies is now `anneal10_hi`. In plain play it wins 66.4 % on `rooms_mv_8` and 53.1 % on `rooms_mv_8_hard`, level with `safe_anneal`. With respawn it is level with or above `ctl` on every preset, and it does not wait.
 
 ### Training throughput
 
