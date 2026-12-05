@@ -904,6 +904,36 @@ The parents were not run on `rooms_mv_4` and `rooms_mv_8_hard`. Their `rooms_8_m
   Of the 210 enemy deaths of `mv_plain`, 79 % happen in the air and 78 % with the enemy below the player: it jumps and lands on one. 88 % are enemies patrolling at most 32 px, mostly on climb ledges, and 74 % move at the faster speed of 1 px per step. What the network gets wrong is the timing of a jump onto a ledge where an enemy patrols. It only sees the enemy now and 16 steps ahead, while such a jump lasts about 20 to 36 steps.
 * **Both runs levelled off.** The training win rate of `mv_plain` rose from 0.71 at 6M steps to about 0.80 at 20M and stayed there. That of `mv` levelled off at about 0.975. More steps of the same training are unlikely to close the gap in plain play.
 
+#### Seeing enemies further ahead, and safety labels
+
+Three arms continue `mv_plain` for 20M steps on the same training levels, without respawn (`runs/ppo_rooms_enemy_20261204/queue.sh`, 4.7 h side by side, then 3 h of evaluations):
+
+* `ctl` changes nothing, so it measures what more training alone gives.
+* `ahead` adds `--enemy-ahead`: enemy positions 8 and 32 steps ahead, zero-initialised.
+* `ahead_safe` adds the same view and safety labels (`--safety-coef 0.5 --safety-horizon 8`). The labels now follow the enemies in time; see [Fatal-action labels from the simulator](#fatal-action-labels-from-the-simulator).
+
+Win rate on the same 256 dev seeds, plain play / room respawn:
+
+| Preset | `mv_plain` | `ctl` | `ahead` | `ahead_safe` |
+|---|---|---|---|---|
+| `rooms_mv_4` | 74.5 / 86.7 % | 76.5 / 91.4 % | 77.6 / 87.5 % | 78.0 / 80.0 % |
+| `rooms_mv_8` | 58.2 / 80.7 % | 59.0 / 81.6 % | 63.1 / 80.7 % | **65.6** / 72.1 % |
+| `rooms_mv_8_hard` | 41.0 / 76.2 % | 48.8 / 73.8 % | 49.2 / 73.8 % | 49.6 / 58.6 % |
+| `rooms_var_8` | 97.1 / 97.5 % | 97.5 / 98.0 % | 98.8 / 98.8 % | 96.7 / 96.7 % |
+| `rooms_8_max` | 89.5 / 93.4 % | 86.7 / 94.1 % | 90.2 / 93.0 % | 87.5 / 89.1 % |
+
+* **More training helps on the hardest preset, and only there.** `ctl` gains 7.8 points on `rooms_mv_8_hard`, paired +46/−26 (p = 0.02), and nothing significant elsewhere.
+* **Seeing further ahead helps on `rooms_mv_8`, but the gain is not significant.** Against `ctl`, `ahead` is +4.1 points (+40/−30, p = 0.28) and `ahead_safe` is +6.6 (+35/−19, p = 0.04). On `rooms_mv_8_hard` the three arms are level, at about 49 %.
+* **Safety labels trade deaths for timeouts.** In plain play on the two eight-room mover presets:
+  * `ahead_safe` dies 29 and 63 times, against 89 and 124 for `ctl`;
+  * it times out 55 and 66 times, against 11 and 7;
+  * its median winning episode is 50–80 frames longer.
+
+  With respawn, deaths fall from 378 and 630 for `ctl` to 38 and 135. Timeouts rise so much that `ahead_safe` loses 9 to 15 points on the mover presets (p ≤ 10⁻³). The network learns to wait rather than to time the jump. `ahead` alone also dies less with respawn, 289 and 478, without winning more.
+* **Plain-play deaths are not sampling noise.** The same `mv_plain` model with greedy actions (T = 0) wins 43.4 % on `rooms_mv_8`, against 58.2 % at T = 1 (paired +16/−52, p ≈ 10⁻⁵). At T = 0.5 it wins 52.0 %. On `rooms_mv_8_hard`, T = 0 gives 46.1 % against 41.0 %, which is not significant. Sampling gets the network out of places where its greedy action loops until time runs out: 17 and 21 timeouts at T = 0, against 7.
+
+The best network alone on enemies is now `ahead_safe`: 65.6 % on `rooms_mv_8` and 49.6 % on `rooms_mv_8_hard`. Its caution costs time, which goes against the speedrun goal. The next step is a lighter or annealed safety coefficient, or more time pressure in training.
+
 ### Training throughput
 
 A profile of PPO on `v2_huge` showed most of the wall time going to level generation: a `v2_huge` level takes about two seconds to generate, and with `--num-levels 0` every reset generates one. Three changes remove that and other overheads without changing what is learned (a 20-update run gives the same returns to the last digit):
