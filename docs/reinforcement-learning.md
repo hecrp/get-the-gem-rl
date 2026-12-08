@@ -992,6 +992,270 @@ Win rate on the same 256 dev seeds, plain play / room respawn. `ctl` and `safe_a
 
 The best network alone on enemies is now `anneal10_hi`. In plain play it wins 66.4 % on `rooms_mv_8` and 53.1 % on `rooms_mv_8_hard`, level with `safe_anneal`. With respawn it is level with or above `ctl` on every preset, and it does not wait.
 
+#### Training seeds
+
+Every arm above was trained once, with `--seed 12`. The paired tests count the noise of the evaluation maps but not that of training. Two more seeds of `ctl` and of `anneal10_hi` measure the latter (`runs/ppo_rooms_seeds_20261205/queue.sh`, four runs side by side for 4.6 h, then 3.2 h of evaluations). All of them continue the same `mv_plain` model for 20M steps, so this is the spread of those 20M steps, not of a whole training from scratch.
+
+Win rate on the same 256 dev seeds for seeds 12, 13 and 14, and their mean:
+
+| Preset | `ctl`, plain | `anneal10_hi`, plain | `ctl`, respawn | `anneal10_hi`, respawn |
+|---|---|---|---|---|
+| `rooms_mv_4` | 76.5, 77.3, 76.1 → 76.6 % | 83.1, 81.2, 78.0 → **80.8 %** | 91.4, 91.0, 87.8 → 90.1 % | 92.2, 90.6, 87.8 → 90.2 % |
+| `rooms_mv_8` | 59.0, 58.2, 57.0 → 58.1 % | 66.4, 63.1, 66.8 → **65.4 %** | 81.6, 81.6, 80.7 → 81.3 % | 81.6, 84.0, 82.0 → 82.5 % |
+| `rooms_mv_8_hard` | 48.8, 44.9, 51.2 → 48.3 % | 53.1, 52.7, 52.7 → **52.8 %** | 73.8, 77.7, 75.8 → 75.8 % | 79.7, 80.9, 78.1 → **79.6 %** |
+| `rooms_var_8` | 97.5, 97.1, 97.1 → 97.2 % | 98.0, 97.1, 97.1 → 97.4 % | 98.0, 97.5, 98.4 → 98.0 % | 98.4, 98.0, 97.1 → 97.8 % |
+| `rooms_8_max` | 86.7, 88.7, 91.4 → 88.9 % | 94.1, 90.2, 92.2 → **92.2 %** | 94.1, 94.5, 96.1 → 94.9 % | 96.5, 95.3, 96.1 → 96.0 % |
+
+Pooling the three seeds, each map is compared once per seed, `anneal10_hi` against the `ctl` of the same seed.
+
+* **The safety gain is real.** In plain play `anneal10_hi` wins more on every preset with movers or many hazards:
+  * `rooms_mv_8`: +7.3 points, +119/−65 (p = 8·10⁻⁵). Every `anneal10_hi` seed beats every `ctl` seed.
+  * `rooms_mv_4`: +4.2 points, +73/−41 (p = 0.004).
+  * `rooms_mv_8_hard`: +4.5 points, +134/−99 (p = 0.03). Every `anneal10_hi` seed beats every `ctl` seed here too.
+  * `rooms_8_max`: +3.3 points, +63/−38 (p = 0.02).
+
+  With respawn the only significant gain is on `rooms_mv_8_hard`: +3.8 points, +74/−45 (p = 0.01).
+* **One seed is not enough to rank arms that differ by less than about 5 points.** The three seeds of one arm span up to 6.3 points on a preset (`ctl` on `rooms_mv_8_hard`, 44.9 to 51.2 %) and typically 2 to 5. Some earlier single-seed conclusions are within that range: `anneal5` against `anneal10` (7.1 points), `anneal10_hi` against `anneal10`, and the respawn differences between the safety arms. Gains of 7 points or more that every seed agrees on, like the one on `rooms_mv_8` and the 7.8 points of `ctl` over `mv_plain` on `rooms_mv_8_hard`, are not in doubt.
+
+Across the three seeds, the best network alone on enemies is `anneal10_hi`. In plain play it wins 65.4 % on `rooms_mv_8` and 52.8 % on `rooms_mv_8_hard`. Deaths still decide most of its losses: on average 72 and 107 of the 244 and 256 maps, against 10 to 20 timeouts.
+
+#### A full-map route planner as the ceiling
+
+The frontier planner (`rl.oracle_explorer`) is not a ceiling on room chains. It only knows the terrain it has seen, so it walks into pits it can only discover from inside, and it does not model movers in time. `rl.route_planner` is a reference and a teacher, never used at play time:
+
+* It reads the whole level and runs A* over moves made of whole decisions (each button held `frame_skip` frames), costed in engine frames.
+* Each move is simulated from the exact state, step number included, so enemies and lifts are where they will be.
+* On levels with movers a node is an 8 px position bucket, the gem flag and a 32-frame time bucket. Wait moves (1, 2, 4 or 8 NOOP decisions) let it let an enemy pass or ride a lift.
+* Budget: 6000 expansions; a map takes about 18 s (median).
+
+On the first 32 or 64 dev seeds of the panel (`runs/route_ceiling_20261206`):
+
+| Preset | Route planner | `anneal10_hi` (3 seeds, 256 maps) |
+|---|---|---|
+| `rooms_mv_4` | 100 % (32) | 80.8 % |
+| `rooms_mv_8` | 98.3 % (60) | 65.4 % |
+| `rooms_mv_8_hard` | 90.6 % (64; 6 with no route in budget) | 52.8 % |
+| `rooms_8_max` | 100 % (32) | 92.2 % |
+
+The gap on the mover presets is 25 to 40 points. A route exists on nearly every map, so the network loses on maps it could win.
+
+#### Imitating the route planner
+
+`rl.ppo --demo-bc DIR` adds an imitation loss to PPO:
+
+* The last `--demo-bc-envs` environments wrap `rl.demo_start.DemoReplay`. They play whole winning routes of the planner and ignore the policy's actions; `info['demo_action']` holds the planner's button.
+* Their observations come from the agent's own wrapper stack, so the GRU memory is built along the route.
+* Their steps are masked out of the PPO, value and entropy losses and of the statistics. A cross-entropy loss on the planner's buttons, weighted by `--demo-bc-coef`, replaces them.
+* With `--demo-bc-steps` the weight anneals linearly to 0. At 0 the replay environments go back to playing the policy.
+
+The demonstrations are 1,478 winning routes on `rooms_mv_train` training levels (seeds 3,000,000 to 3,001,516), collected in about 1.4 h with 12 workers (`python -m rl.route_planner --preset rooms_mv_train --start-seed 3000000 ... --out`). A demonstration names its level by preset and seed. `DemoReplay` and `DemoStart` read it from the training `--level-cache` when the cache holds that seed. The first run regenerated each level (about 90 s on `rooms_mv_train`) and trained at 180 steps/s instead of 1,600.
+
+Three arms (`runs/ppo_rooms_bc_20261206/queue.sh`) follow the `anneal10_hi` recipe with seed 12. Each continues `mv_plain` for 20M steps, with 4 of the 32 environments playing routes:
+
+* `bc_low`: weight 0.1 throughout.
+* `bc`: weight 0.5 throughout.
+* `bc_anneal`: weight 1.0 annealed to 0 over the first 10M steps.
+
+The three ran side by side for 4.5 h, then 2.4 h of evaluations. The imitation accuracy reached 0.95 (`bc_low`) to 0.98 (`bc`). Early on all three won less in training than the baseline: 72 to 77 % against 79 to 83 % at 2.9M steps. Over the last 1,000 updates `bc_anneal` won 87.5 %, against 84.5 to 85.0 % for the three `anneal10_hi` seeds.
+
+Win rate on the 256 dev seeds. The paired tests compare against `anneal10_hi` seed 12, the same training seed. The range is that of the three `anneal10_hi` seeds:
+
+| Preset | `anneal10_hi` seeds | `bc_low` | `bc` | `bc_anneal` | `bc_anneal` vs seed 12 |
+|---|---|---|---|---|---|
+| `rooms_mv_4` | 78.0 to 83.1 | 81.6 | 84.7 | **87.1** | +25/−15 (p = 0.15) |
+| `rooms_mv_8` | 63.1 to 66.8 | 66.0 | 61.9 | **71.3** | +38/−26 (p = 0.17) |
+| `rooms_mv_8_hard` | 52.7 to 53.1 | 53.5 | 47.7 | **62.9** | +58/−33 (p = 0.01) |
+| `rooms_var_8` | 97.1 to 98.0 | 96.3 | 93.9 | 94.7 | +3/−11 (p = 0.06) |
+| `rooms_8_max` | 90.2 to 94.1 | 89.1 | 86.7 | 90.6 | +9/−18 (p = 0.12) |
+| `rooms_mv_8`, respawn | 81.6 to 84.0 | 86.9 | 88.1 | **93.0** | +31/−3 (p = 8·10⁻⁷) |
+| `rooms_mv_8_hard`, respawn | 78.1 to 80.9 | 85.2 | 84.0 | **90.6** | +31/−3 (p = 8·10⁻⁷) |
+
+Results:
+
+* **Imitation that ends helps on enemies, by more than the seed spread.**
+  * On `rooms_mv_8_hard` `bc_anneal` wins 62.9 %, 9.8 points above the best of the three `anneal10_hi` seeds. Those seeds span only 0.4 points, and no seed of any arm so far reached 55 %.
+  * It dies on 93 maps against 109 for seed 12, and times out on 2 against 11.
+  * With respawn it wins 93.0 % and 90.6 % on `rooms_mv_8` and `rooms_mv_8_hard`. That is 9 to 10 points above every `anneal10_hi` seed, with only 3 maps lost against seed 12 on each. Its timeouts fall from 45 to 17 and from 52 to 24: with respawn, the network gets through enemies and lifts it used to block on.
+* **Imitation that never ends does not help.** `bc_low` is within the seed spread everywhere in plain play. `bc`, at weight 0.5, is worse than every baseline seed on `rooms_mv_8_hard`, `rooms_var_8` and `rooms_8_max` (−7.4 points against seed 12 on `rooms_8_max`, +8/−27, p = 0.002). Both gain 3 to 6 points with respawn on the mover presets.
+* **Presets without movers looked a little worse.** With seed 12 alone, `bc_anneal` gave up 2.7 points on `rooms_var_8` and 1.6 on `rooms_8_max` against the mean of the three seeds. Seeds 13 and 14 (below) show this was seed noise.
+* **The planner's gap is closed by about a quarter.** On `rooms_mv_8_hard` the network alone goes from 52.8 % to 62.9 % against a ceiling of 90.6 %, and on `rooms_mv_8` from 65.4 % to 71.3 % against 98.3 %. The panel figures are on 256 maps; the ceiling is estimated on 60 and 64 of them.
+
+**Replication.** `bc_anneal_s13` and `bc_anneal_s14` repeat the recipe with training seeds 13 and 14 (`runs/ppo_rooms_bc_20261206/queue_seeds.sh`). In the table below, the means are over the three seeds of each recipe, compared per map with a paired t-test. Each sign test pairs a seed with the `anneal10_hi` run of the same seed:
+
+| Preset | `anneal10_hi` s12 / s13 / s14 | `bc_anneal` s12 / s13 / s14 | Mean difference | Sign tests, same seed |
+|---|---|---|---|---|
+| `rooms_mv_4` | 83.1 / 81.2 / 78.0 | 87.1 / 85.1 / 82.4 | **+4.1** (p = 0.008) | +25/−15, +26/−16, +25/−14 |
+| `rooms_mv_8` | 66.4 / 63.1 / 66.8 | 71.3 / 66.8 / 71.3 | **+4.4** (p = 0.03) | +38/−26, +36/−27, +34/−23 |
+| `rooms_mv_8_hard` | 53.1 / 52.7 / 52.7 | 62.9 / 56.6 / 64.8 | **+8.6** (p = 2·10⁻⁴) | +58/−33, +43/−33, +56/−25 |
+| `rooms_var_8` | 98.0 / 97.1 / 97.1 | 94.7 / 98.8 / 98.8 | 0.0 | +3/−11, +7/−3, +6/−2 |
+| `rooms_8_max` | 94.1 / 90.2 / 92.2 | 90.6 / 91.4 / 92.6 | −0.7 (p = 0.58) | +9/−18, +18/−15, +13/−12 |
+| `rooms_mv_4`, respawn | 92.2 / 90.6 / 87.8 | 94.9 / 94.1 / 93.3 | **+3.9** (p = 7·10⁻⁴) | +11/−4, +16/−7, +17/−3 |
+| `rooms_mv_8`, respawn | 81.6 / 84.0 / 82.0 | 93.0 / 87.3 / 90.6 | **+7.8** (p = 6·10⁻⁸) | +31/−3, +13/−5, +24/−3 |
+| `rooms_mv_8_hard`, respawn | 79.7 / 80.9 / 78.1 | 90.6 / 84.0 / 87.5 | **+7.8** (p = 2·10⁻⁶) | +31/−3, +22/−14, +36/−12 |
+
+* **The gain replicates.** Each `bc_anneal` seed beats the `anneal10_hi` seed with the same training seed on every mover preset, in plain play and with respawn.
+* **Seed 12 was not the luckiest.** Seed 14 wins 64.8 % on `rooms_mv_8_hard`. Seed 13 is the weakest, at 56.6 %, but is still above every `anneal10_hi` seed.
+* **No cost without movers.** Over the three seeds, the losses on `rooms_var_8` and `rooms_8_max` disappear.
+* **Imitation adds seed spread.** On `rooms_mv_8_hard` the three seeds span 8.2 points, against 0.4 without imitation. What the network takes from the routes depends on the run.
+
+#### Where the network dies
+
+`rl.death_recovery` replays the panel episodes of `bc_anneal` (seed 12, plain play, sampled as in `rl.expert_iteration evaluate`, so the rows match). For each death it records three things:
+
+* **Cause:** a fall, a static hazard, or an enemy.
+* **Visibility:** whether the killer was in any of the network's enemy channels at 1, 4, 8 and 16 decisions before the death. The channels are the local mover crop now, `MOVER_SOON` steps ahead and the `ENEMY_AHEAD` steps.
+* **Recoverability:** whether the route planner still finds a win from the state 4, 8, 16 and 32 decisions before the death. `--from-spawn` also checks whether the planner wins the level from the start, so levels it cannot solve at all are set apart.
+
+| | `rooms_mv_8_hard` | `rooms_mv_8` | Training levels (4,000) |
+|---|---|---|---|
+| Deaths | 93 of 256 | 64 of 244 | 452 |
+| Enemy / hazard / fall | 77 / 16 / 0 | 59 / 5 / 0 | 376 / 76 / 0 |
+| Enemy in view 4 decisions before | 77 of 77 | 59 of 59 | 376 of 376 |
+| Enemy in view 16 decisions before | 72 | 58 | 355 |
+| Planner wins the level from the spawn | 82 | 59 | not run |
+| Recoverable 4 / 8 / 16 / 32 decisions back, on those | 76 / 78 / 74 / 69 | 58 / 58 / 57 / 53 | 409 at 8, 365 at 24 (all deaths) |
+
+* **The network sees what kills it.** Every enemy death had the enemy in view at least 4 decisions earlier, and almost every one 16 decisions earlier. A wider view or a longer look-ahead would not help.
+* **The deaths are mistakes made with time to spare.** On levels the planner solves, it still wins from 4 decisions before 93 % (`rooms_mv_8_hard`) and 98 % (`rooms_mv_8`) of the deaths, and from 32 decisions before 84 % and 90 %. The network is rarely trapped. It walks into an enemy it has seen, in a state that still has a way out.
+
+#### DAgger on deaths
+
+The same tool writes demonstrations (`--demos`): the network's own decisions up to the cut, then the planner's winning decisions from there. `label_from` marks the cut. `DemoReplay` replays the prefix to build the GRU memory along the network's own route, with `demo_action = -2`, which `rl.ppo` leaves out of every loss. Only the planner's decisions are labels.
+
+`bc_anneal` played 4,000 training levels (seeds 3,002,000 to 3,005,999) and won 3,500 of them. Cuts at 8 and 24 decisions before each death gave 774 verified recovery demonstrations in 56 minutes with 8 workers. `dagger_s12` and `dagger_s13` follow the `bc_anneal` recipe with 2,252 demonstrations: the 1,478 routes plus the 774 recoveries (`runs/ppo_rooms_dagger_20261207/queue.sh`).
+
+| Preset | `bc_anneal` s12 / s13 / s14 | `dagger` s12 / s13 | Same seed, s12 | Same seed, s13 |
+|---|---|---|---|---|
+| `rooms_mv_4` | 87.1 / 85.1 / 82.4 | 88.6 / 85.5 | +20/−16 | +18/−17 |
+| `rooms_mv_8` | 71.3 / 66.8 / 71.3 | 73.8 / 68.4 | +37/−31 | +36/−32 |
+| `rooms_mv_8_hard` | 62.9 / 56.6 / 64.8 | 60.2 / 64.5 | +32/−39 | **+47/−27 (p = 0.03)** |
+| `rooms_var_8` | 94.7 / 98.8 / 98.8 | 98.8 / 96.3 | +11/−1 (p = 0.006) | +2/−8 |
+| `rooms_8_max` | 90.6 / 91.4 / 92.6 | 93.4 / 91.8 | +18/−11 | +17/−16 |
+| `rooms_mv_8`, respawn | 93.0 / 87.3 / 90.6 | 92.6 / 90.6 | +7/−8 | +14/−6 |
+| `rooms_mv_8_hard`, respawn | 90.6 / 84.0 / 87.5 | 89.1 / 88.7 | +7/−11 | **+21/−9 (p = 0.04)** |
+
+* **No clear gain.** Over the two seeds, DAgger is within 1 to 2 points of the mean of the three `bc_anneal` seeds everywhere. No difference against that mean is significant.
+* **The seeds disagree.** Seed 13 gains 7.9 points on `rooms_mv_8_hard` over `bc_anneal_s13`, but that was the weakest `bc_anneal` seed. Seed 12 loses 2.7 points against its own.
+* **The recoveries are a weak signal.** They are a third of the demonstrations, and their weight anneals to 0 at 10M steps like the routes'. They come from one round of `bc_anneal`'s mistakes, not from the student being trained.
+
+**Second round** (`runs/ppo_rooms_dagger2_20261207/queue.sh`). Each round-1 network played the same 4,000 training levels:
+
+* `dagger_s12` won 3,536 and died on 409. `dagger_s13` won 3,521 and died on 428. `bc_anneal` had died on 452.
+* 91 % of these deaths were still recoverable from 8 decisions back.
+* They gave 707 and 731 new recovery demonstrations.
+
+`dagger2_s12` and `dagger2_s13` follow the same recipe from the same start. They imitate the routes, the round-1 recoveries and their own round-2 recoveries, drawn 0.4 / 0.3 / 0.3 with `--demo-bc-weights`: `load_demos` gives each demonstration a `draw` probability, and `DemoReplay` samples by it. Recoveries become 60 % of the replays instead of 34 %. Their prefixes carry no labels, so 61 % of the replayed steps are labelled, against 77 % in round 1. Recoveries become 52 % of the labels, against 28 %.
+
+| Preset | `bc_anneal` s12 / s13 / s14 | Round 1 s12 / s13 | Round 2 s12 / s13 | Round 2 vs `bc_anneal` mean | Round 2 vs round 1 mean |
+|---|---|---|---|---|---|
+| `rooms_mv_4` | 87.1 / 85.1 / 82.4 | 88.6 / 85.5 | 85.5 / 85.5 | +0.7 | −1.6 |
+| `rooms_mv_8` | 71.3 / 66.8 / 71.3 | 73.8 / 68.4 | 74.6 / 70.9 | +2.9 (p = 0.16) | +1.6 |
+| `rooms_mv_8_hard` | 62.9 / 56.6 / 64.8 | 60.2 / 64.5 | 60.9 / 60.5 | −0.7 | −1.6 |
+| `rooms_var_8` | 94.7 / 98.8 / 98.8 | 98.8 / 96.3 | 98.0 / 96.7 | −0.1 | −0.2 |
+| `rooms_8_max` | 90.6 / 91.4 / 92.6 | 93.4 / 91.8 | 93.4 / 91.8 | +1.0 | 0.0 |
+| `rooms_mv_4`, respawn | 94.9 / 94.1 / 93.3 | 96.1 / 95.3 | 97.3 / 96.5 | **+2.7** (p = 0.009) | +1.2 |
+| `rooms_mv_8`, respawn | 93.0 / 87.3 / 90.6 | 92.6 / 90.6 | 96.3 / 95.1 | **+5.4** (p = 10⁻⁵) | **+4.1** (p = 5·10⁻⁴) |
+| `rooms_mv_8_hard`, respawn | 90.6 / 84.0 / 87.5 | 89.1 / 88.7 | 93.0 / 91.8 | **+5.0** (p = 7·10⁻⁶) | **+3.5** (p = 5·10⁻⁴) |
+| `rooms_8_max`, respawn | 97.3 / 96.1 / 95.3 | 97.3 / 95.7 | 97.3 / 98.8 | +1.8 (p = 0.02) | +1.6 |
+
+* **With respawn, round 2 is the best network so far.** Both seeds beat every `bc_anneal` and round-1 seed on `rooms_mv_8` and `rooms_mv_8_hard`. Against the same seed's round-1 network they gain +11/−2 and +16/−5 maps on `rooms_mv_8`, and +12/−2 and +13/−5 on `rooms_mv_8_hard`.
+* **It does not die less.** In plain play it loses the same maps to enemies: 97 deaths on `rooms_mv_8_hard` for each seed, against 78 to 97 for `bc_anneal`. With respawn it dies more per episode (1.37 and 1.44 on `rooms_mv_8_hard`, against 0.81 to 1.12). Its gain is in timeouts: 18 and 21 on `rooms_mv_8_hard` against 24 to 41, and 9 and 12 on `rooms_mv_8` against 17 to 31. It gets stuck less and goes on after a death. It does not avoid the death.
+* **Why.** A recovery's labels are the planner's whole way to the win from the cut, a median of 112 decisions. Only the first few are about the enemy that killed the network; the rest are about moving through the remaining rooms. The imitation mostly teaches the network to finish from the states where it gets into trouble. To teach it to avoid deaths, the labels near the cut would have to weigh more, for example only the first 16 decisions after it.
+
+#### A risk dial
+
+`rl.risk_dial.RiskDial` draws a dial `d` from {0, ¼, ½, ¾, 1} at each reset. A death costs `3·d` more (`death_penalty`). The network sees `d` in slot 7 of the vector input, which `--no-goal-vector` leaves at zero, so the input size does not change. `dial_s12` follows the `bc_anneal` recipe trained with room respawn and time as the cost (`--room-respawn --step-penalty 0.001`, so a typical run of about 1,400 frames costs 1.4). It is evaluated with respawn at d = 0, ½ and 1 (`rl.expert_iteration evaluate --dial`).
+
+Room respawn. Win %, then median frames on the maps every arm won (190 to 231 per preset), then deaths per episode:
+
+| Preset | `bc_anneal` s12 | d = 0 | d = ½ | d = 1 |
+|---|---|---|---|---|
+| `rooms_mv_4` | 94.9 · 603 · 0.22 | 96.9 · 592 · 0.28 | 96.9 · 591 · 0.33 | 95.7 · 597 · 0.29 |
+| `rooms_mv_8` | 93.0 · 1,358 · 0.62 | 93.9 · 1,330 · 0.81 | 91.4 · 1,320 · 0.90 | 92.2 · 1,312 · 0.75 |
+| `rooms_mv_8_hard` | 90.6 · 1,410 · 1.12 | 91.8 · 1,392 · 1.07 | 91.0 · 1,384 · 1.01 | 90.6 · 1,408 · 0.99 |
+| `rooms_var_8` | 96.7 · 1,248 · 0.03 | 99.2 · 1,229 · 0.02 | 98.8 · 1,220 · 0.02 | 98.8 · 1,231 · 0.03 |
+| `rooms_8_max` | 97.3 · 1,326 · 0.42 | 98.8 · 1,312 · 0.08 | 96.9 · 1,324 · 0.10 | 96.5 · 1,316 · 0.13 |
+
+* **The network ignores the dial.** At d = 0 it neither dies more nor finishes sooner than at d = 1. The differences between dial settings are within noise.
+* **Time as the cost makes it slightly faster.** On the maps both won, `dial_s12` finishes before `bc_anneal` on 58 to 66 % of them on every mover preset and on `rooms_var_8` (sign tests p ≤ 0.02), except d = 1 on `rooms_mv_8_hard` (56 %, p = 0.1). That is 1 to 3 % fewer frames, and it wins as often or more.
+* **Training with respawn costs a little in plain play.** At d = 1 with death ending the episode, it wins 81.2 % on `rooms_mv_4` against 87.1 % (+17/−32, p = 0.04), and 59.0 % on `rooms_mv_8_hard` against 62.9 % (not significant).
+* **Why the dial does nothing.** The network's runs are already close to the planner's routes. The safe route and the fast one are nearly the same, so a death cost of 0 to 3 against a win worth 9 changes little that the network could learn. A dial that changes the best route would be needed, for example one that also scales the time cost.
+
+#### Restarting from the first room
+
+This is the rule chosen for the game, for a race against the clock. A death puts the player back at the spawn, alive and at rest, with the gem back in place and the exit closed. Only the clock keeps running: `step_count`, which also drives the movers. A death therefore never ends the episode. The only loss is running out of time, and the frames of a win include every failed attempt.
+
+* **In the engine.** `rl.env.respawn_at_start` saves the state, resets the game and loads the fresh state with the old `step_count` and RNG state. `GemEnv(respawn='start')` applies it.
+* **For evaluation.** `rl.expert_iteration evaluate --respawn start` counts the deaths through `info['respawned']`.
+* **For training.** `rl.ppo --start-respawn` sets the same rule; it cannot be combined with `--room-respawn`.
+* **The gem's reward is paid once.** `_had_gem` stays set after a restart, so a network cannot farm it by picking the gem up again.
+
+None of the networks was trained with this rule. `runs/start_respawn_20261207/queue.sh` evaluates nine of them on the usual panel:
+
+* `anneal10_hi` (seed 12), with no imitation;
+* `bc_anneal` seeds 12 to 14;
+* both DAgger rounds, seeds 12 and 13;
+* `dial_s12`, at d = 1.
+
+Win % with the restart rule:
+
+| Preset | No imitation s12 | `bc_anneal` s12 / s13 / s14 | Round 1 s12 / s13 | Round 2 s12 / s13 | Dial, d = 1 |
+|---|---|---|---|---|---|
+| `rooms_mv_4` | 89.0 | 95.7 / 92.9 / 92.2 | 94.9 / 92.9 | 94.9 / 92.9 | 93.7 |
+| `rooms_mv_8` | 76.2 | 82.8 / 77.0 / 81.6 | 86.1 / 80.7 | **89.3 / 84.4** | 79.5 |
+| `rooms_mv_8_hard` | 62.1 | 75.8 / 71.5 / 72.7 | 78.9 / 77.7 | **82.4 / 78.9** | 72.7 |
+| `rooms_var_8` | 98.4 | 96.3 / 98.8 / 98.8 | 99.2 / 96.7 | 98.4 / 98.0 | 98.4 |
+| `rooms_8_max` | 95.7 | 94.9 / 92.6 / 93.8 | 97.3 / 94.5 | 97.3 / 98.0 | 92.2 |
+
+* **The restart rule sits between plain play and room respawn.** On `rooms_mv_8_hard`, `bc_anneal` wins 72 to 76 %. That is against 57 to 65 % when a death ends the episode, and 84 to 91 % with room respawn.
+* **Imitation helps most on the hard preset.** Each `bc_anneal` seed beats the network without imitation on `rooms_mv_8_hard`: +55/−20, +50/−26 and +54/−27 maps, p from 6·10⁻⁵ to 0.008.
+* **Round 2 is the best network.** It beats `bc_anneal` with the same seed on:
+  * `rooms_mv_8_hard`: +31/−14 and +39/−20 (p = 0.016 and 0.018);
+  * `rooms_mv_8`: +28/−12 and +30/−15 (p = 0.017 and 0.036).
+
+  Round 1 gains less: +31/−23 and +34/−18 on `rooms_mv_8_hard`. This matches room respawn, where round 2 was also best. In plain play it was no better.
+* **Round 2 wins by running out of time less, not by dying less.** On `rooms_mv_8_hard` it dies 1.20 and 1.28 times per episode, against 0.87 and 1.07 for `bc_anneal` with the same seeds. But it times out on only 45 and 54 maps, against 62 and 73. Its recoveries taught it to finish from where it got into trouble, and a restart gives it the time to use that.
+* **Its wins take slightly longer.** On the 109 `rooms_mv_8_hard` maps that seven of the networks all won (all but `bc_anneal_s14` and the dial network), the medians are:
+
+  | Network | Median frames, s12 / s13 |
+  |---|---|
+  | Round 2 | 1,397 / 1,400 |
+  | `bc_anneal` | 1,371 / 1,417 |
+  | Round 1 | 1,355 / 1,378 |
+  | No imitation (s12 only) | 1,406 |
+
+  Every failed attempt counts toward these frames.
+* **The dial network wins less.** At d = 1 it wins 72.7 % on `rooms_mv_8_hard` and 79.5 % on `rooms_mv_8`, below `bc_anneal_s12`. It was trained with room respawn, which puts a dying network back close to where it died. Under the restart rule, a death costs the whole run so far.
+* **Where they get stuck.** 24 `rooms_mv_8_hard` maps are lost by all four of `anneal10_hi`, `bc_anneal` s12 to s14. On most of them every network stops in the same room. Images of four of them are in `outputs/hard_maps/`, drawn with each mover's path: a climb from a floor gap past a floor enemy, a lift timed against an enemy on the next ledge, a long vertical map.
+
+**Training with the restart rule** (`runs/ppo_rooms_start_20261208/queue.sh`). Three networks:
+
+* `start_s12` and `start_s13` follow round 2's recipe, start and demonstrations with `--start-respawn`. That is the only change.
+* `ft_s12` is `dagger2_s12` trained 10M more steps with `--start-respawn`. It has no imitation and no safety labels.
+* All three use 4 environment workers. The two 20M runs took 4 hours side by side, at about 1,500 steps per second each.
+
+Restart rule. Win %, then deaths per episode, then median frames on the maps all six networks won. The last column is against round 2 with the same seed.
+
+| Preset | `bc_anneal` s12 | Round 2 s12 / s13 | `ft_s12` | `start` s12 / s13 | vs round 2: `ft_s12`; `start` s12 / s13 |
+|---|---|---|---|---|---|
+| `rooms_mv_4` | 95.7 · 0.18 · 602 | 94.9 / 92.9 · 0.25 / 0.29 · 620 / 622 | 97.3 · 0.45 · 616 | 96.9 / 98.0 · 0.37 / 0.33 · 614 / 601 | +10/−4; +9/−4, **+13/−0** |
+| `rooms_mv_8` | 82.8 · 0.64 · 1,334 | 89.3 / 84.4 · 0.60 / 0.69 · 1,364 / 1,383 | **94.7** · 0.98 · 1,328 | **94.7 / 93.4** · 1.03 / 0.98 · 1,332 / 1,304 | **+16/−3**; **+18/−5**, **+29/−7** |
+| `rooms_mv_8_hard` | 75.8 · 1.07 · 1,388 | 82.4 / 78.9 · 1.20 / 1.28 · 1,463 / 1,442 | **89.8** · 1.94 · 1,354 | **86.7 / 89.8** · 1.93 / 1.37 · 1,439 / 1,374 | **+26/−7**; +21/−10, **+36/−8** |
+| `rooms_var_8` | 96.3 · 0.03 · 1,246 | 98.4 / 98.0 · 0.01 / 0.02 · 1,244 / 1,265 | 98.4 · 0.01 · 1,250 | 97.5 / 98.8 · 0.01 / 0.03 · 1,245 / 1,228 | +3/−3; +3/−5, +4/−2 |
+| `rooms_8_max` | 94.9 · 0.42 · 1,330 | 97.3 / 98.0 · 0.06 / 0.18 · 1,348 / 1,362 | 99.2 · 0.11 · 1,346 | 96.9 / 98.4 · 0.13 / 0.14 · 1,337 / 1,316 | +7/−2; +6/−7, +4/−3 |
+
+Bold is p ≤ 0.011 (sign test). `start_s12` on `rooms_mv_8_hard` gives p = 0.07.
+
+* **Training with the rule pays under the rule.** On `rooms_mv_8_hard`, `ft_s12` and `start_s13` win 89.8 %, and `start_s12` 86.7 %, against 82.4 and 78.9 % for round 2. That is close to the planner's 90.6 % in plain play, though the planner is not under this rule. On `rooms_mv_8` all three reach 93 to 95 %.
+* **The fine-tune is the cheap way.** 10M steps from `dagger2_s12` gain as much as 20M steps of the whole recipe with the rule.
+* **They die more, and win faster anyway.**
+  * Deaths: on `rooms_mv_8_hard` `ft_s12` dies 1.94 times per episode, against 1.20 for `dagger2_s12`.
+  * Speed: on the maps both win, it is faster on 123 of 202 (p = 0.002). The median of all six networks' common wins drops from 1,463 frames to 1,354.
+  * Why: they play the rule. A death costs only the time back to it, so a quick attempt that sometimes dies beats a careful one. They have not learned to avoid enemies, only that dying is cheap.
+* **No gain in plain play.**
+  * `ft_s12` and `start_s13` match round 2 on win rate on every preset. `start_s12` loses 6.6 points on `rooms_mv_8_hard` (+29/−46, p = 0.06).
+  * On the maps they win, they are faster than round 2 on `rooms_mv_8` and `rooms_mv_8_hard`: 58 to 66 % of maps, p ≤ 0.023 in five of six comparisons.
+
 ### Training throughput
 
 A profile of PPO on `v2_huge` showed most of the wall time going to level generation: a `v2_huge` level takes about two seconds to generate, and with `--num-levels 0` every reset generates one. Three changes remove that and other overheads without changing what is learned (a 20-update run gives the same returns to the last digit):
