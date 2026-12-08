@@ -209,12 +209,22 @@ def safety_weight(args, steps_done):
     return coef * max(0.0, 1.0 - steps_done / span) if span else coef
 
 
-def make_vec_env(levels, n, args, *, secondary=None, demos=None, workers=0, safety=False):
+def demo_bc_weight(args, steps_done):
+    """Weight of the imitation loss after ``steps_done`` env steps: ``--demo-bc-coef``,
+    annealed linearly to 0 over ``--demo-bc-steps`` when that is set."""
+    coef = getattr(args, 'demo_bc_coef', 0.0) if getattr(args, 'demo_bc', None) else 0.0
+    span = getattr(args, 'demo_bc_steps', 0)
+    return coef * max(0.0, 1.0 - steps_done / span) if span else coef
+
+
+def make_vec_env(levels, n, args, *, secondary=None, demos=None, workers=0, safety=False,
+                 replay=None, replay_envs=0):
     """``n`` environments (see ``rl.vec``); ``workers`` > 1 steps them in that many
-    processes; ``safety`` adds fatal-action labels (``rl.safety``) to the infos."""
+    processes; ``safety`` adds fatal-action labels (``rl.safety``) to the infos;
+    ``replay`` demonstrations are played in the last ``replay_envs`` of them."""
     from .vec import vector_env
     return vector_env(levels, n, args, secondary=secondary, demos=demos, workers=workers,
-                      safety=safety)
+                      safety=safety, replay=replay, replay_envs=replay_envs)
 
 
 def to_tensors(obs, device):
@@ -365,7 +375,13 @@ def parse_args(argv=None):
                      help='with --mover-view, enemies further ahead in time (rl.env ENEMY_AHEAD)')
     env.add_argument('--room-respawn', action='store_true',
                      help='in room-chain levels a death puts the player back at its room entry (same clock)')
+    env.add_argument('--start-respawn', action='store_true',
+                     help='a death puts the player back at the spawn with the gem in place (same clock)')
     env.add_argument('--step-penalty', type=float, default=0.0)
+    env.add_argument('--risk-dial', type=float, default=0.0, metavar='MAX',
+                     help='each episode draws a dial d from --risk-dial-values; a death costs d * MAX '
+                          'and the agent sees d (rl.risk_dial; needs --no-goal-vector)')
+    env.add_argument('--risk-dial-values', type=float, nargs='+', default=[0.0, 0.25, 0.5, 0.75, 1.0])
     env.add_argument('--distance-shaping', type=float, default=0.0,
                      help='potential-based shaping coefficient (0 = off)')
     env.add_argument('--discounted-shaping', action='store_true',
@@ -410,6 +426,20 @@ def parse_args(argv=None):
                           'start part-way through one')
     ppo.add_argument('--demo-start-prob', type=float, default=0.5,
                      help='probability a training reset starts from a demonstration state')
+    ppo.add_argument('--demo-bc', metavar='DIR', default=None, nargs='+',
+                     help='folders of winning demonstrations (rl.demo_start format, e.g. from '
+                          'rl.route_planner): --demo-bc-envs environments play them instead of the '
+                          'policy, and a cross-entropy loss trains the policy to press their buttons')
+    ppo.add_argument('--demo-bc-envs', type=int, default=4,
+                     help='training environments that play demonstrations (their steps are '
+                          'left out of the PPO loss and the training statistics)')
+    ppo.add_argument('--demo-bc-weights', type=float, nargs='+', default=None, metavar='W',
+                     help='share of the replayed demonstrations drawn from each --demo-bc folder '
+                          '(default: in proportion to the demonstrations each holds)')
+    ppo.add_argument('--demo-bc-coef', type=float, default=0.5, help='weight of the imitation loss')
+    ppo.add_argument('--demo-bc-steps', type=int, default=0,
+                     help='anneal the imitation weight linearly to 0 over this many env steps '
+                          '(0 = constant); the demonstration environments then play the policy')
     ppo.add_argument('--safety-coef', type=float, default=0.0,
                      help='auxiliary loss on simulator-labelled fatal actions (rl.safety); 0 = off')
     ppo.add_argument('--safety-horizon', type=int, default=6,
@@ -482,6 +512,13 @@ def parse_args(argv=None):
         ap.error('--plr needs a preset with a finite --num-levels and valid PLR parameters')
     if not np.isfinite(args.rnd_coef) or args.rnd_coef < 0 or not 0 <= args.rnd_gamma < 1:
         ap.error('RND requires a finite nonnegative coefficient and discount in [0, 1)')
+    if args.demo_bc_weights is not None and (not args.demo_bc or len(args.demo_bc_weights) != len(args.demo_bc)
+                                             or min(args.demo_bc_weights) < 0 or not sum(args.demo_bc_weights)):
+        ap.error('--demo-bc-weights needs one nonnegative weight per --demo-bc folder, not all zero')
+    if args.room_respawn and args.start_respawn:
+        ap.error('--room-respawn and --start-respawn are alternatives')
+    if args.risk_dial and not args.no_goal_vector:
+        ap.error('--risk-dial needs --no-goal-vector (the dial uses a goal-vector slot)')
     if args.observed_goal_memory and not (args.odometry and args.no_goal_vector):
         ap.error('--observed-goal-memory needs --odometry and --no-goal-vector')
     if args.train_route_fraction is not None and (args.preset not in PRESETS_V2 or
@@ -674,8 +711,9 @@ def train(args):
                         'bounded_goal': False, 'start_curriculum': False, 'detach_critic': False, 'mix_preset': None,
                         'recurrent': False, 'compact_encoder': False, 'sequence_length': 16,
                         'mix_envs': None, 'mix_level_cache': None, 'plr': False, 'safety_coef': 0.0, 'safety_horizon': 6,
-                        'safety_steps': 0,
-                        'rnd_coef': 0., 'rnd_gamma': .99, 'room_respawn': False, 'mover_view': False, 'enemy_ahead': False,
+                        'safety_steps': 0, 'demo_bc': None, 'demo_bc_envs': 4, 'demo_bc_coef': 0.5,
+                        'demo_bc_steps': 0, 'demo_bc_weights': None, 'risk_dial': 0.0, 'risk_dial_values': [0.0, 0.25, 0.5, 0.75, 1.0],
+                        'rnd_coef': 0., 'rnd_gamma': .99, 'room_respawn': False, 'start_respawn': False, 'mover_view': False, 'enemy_ahead': False,
                         **resume_ckpt['config']}
         for key, value in saved_config.items():
             if key.startswith('_'):
@@ -764,8 +802,15 @@ def train(args):
         demos = load_demos(args.demo_starts)
         print(f'demo starts: {len(demos)} winning demonstrations, p={args.demo_start_prob}', flush=True)
     safety = getattr(args, 'safety_coef', 0.0) > 0
+    bc_demos, bc_envs = None, 0
+    if getattr(args, 'demo_bc', None):
+        from .demo_start import load_demos
+        bc_demos, bc_envs = load_demos(args.demo_bc, getattr(args, 'demo_bc_weights', None)), args.demo_bc_envs
+        print(f'demo imitation: {len(bc_demos)} demonstrations in {bc_envs} environments, '
+              f'weight {args.demo_bc_coef}', flush=True)
     envs = make_vec_env(training_levels, args.num_envs, args, secondary=secondary, demos=demos,
-                        workers=getattr(args, 'env_workers', 0), safety=safety)
+                        workers=getattr(args, 'env_workers', 0), safety=safety,
+                        replay=bc_demos, replay_envs=bc_envs)
     parameters = list(agent.parameters())
     rnd = None
     if args.rnd_coef:
@@ -802,6 +847,11 @@ def train(args):
     buf_val = torch.zeros((T, N))
     if safety:
         buf_fatal = torch.zeros((T, N, 6), dtype=torch.bool)
+    imitating = bc_demos is not None             # some environments play demonstrations
+    if imitating:
+        buf_demo = torch.full((T, N), -1, dtype=torch.long)
+        is_demo_env = torch.zeros(N, dtype=torch.bool)
+        is_demo_env[N - bc_envs:] = True
     if rnd is not None:
         rnd_grid = torch.empty_like(buf_grid)
         rnd_values = torch.empty_like(buf_val)
@@ -852,6 +902,9 @@ def train(args):
         _set_rng_state(resume_ckpt['rng'])
     grid, vec = to_tensors(obs, 'cpu')
     labelling = True                              # the safety search runs in the environments
+    if imitating:
+        demo_action = torch.as_tensor(reset_info['demo_action'], dtype=torch.long)
+        bc_stats = [0.0, 0.0, 0]                  # imitation loss, accuracy, minibatches
     if safety:
         fatal = torch.as_tensor(reset_info['fatal'] > 0)
         safety_stats = [0.0, 0.0, 0]              # critical decisions, P(fatal) on them, minibatches
@@ -932,6 +985,11 @@ def train(args):
                 if args.kickstart_steps:
                     kick_coef *= max(0.0, 1.0 - (update - 1) * batch / args.kickstart_steps)
             safety_coef = safety_weight(args, (update - 1) * batch)
+            bc_coef = demo_bc_weight(args, (update - 1) * batch)
+            if imitating and bc_coef == 0:
+                envs.call('stop_replay')                # demonstration envs play the policy from now on
+                imitating = False
+                is_demo_env[:] = False
             if safety and labelling and safety_coef == 0:
                 envs.call('set_labelling', False)       # the search costs time and no longer counts
                 labelling = False
@@ -944,6 +1002,8 @@ def train(args):
                 buf_grid[t], buf_vec[t] = grid, vec
                 if safety:
                     buf_fatal[t] = fatal
+                if imitating:
+                    buf_demo[t] = demo_action
                 with torch.no_grad():
                     if args.recurrent:
                         starts[t] = episode_start
@@ -973,6 +1033,9 @@ def train(args):
                         next_seeds[t][i] = info['level_ref']['seed'][i]
                 for i in np.flatnonzero(done):
                     fi = info['final_info']
+                    if imitating and is_demo_env[i]:  # the planner's episodes are not the agent's
+                        ep_ret[i] = 0.0
+                        continue
                     recent.append((ep_ret[i], bool(fi['is_success'][i]), bool(fi['has_gem'][i])))
                     recent_len.append(int(fi['step_count'][i]))
                     if 'climb' in fi:
@@ -994,6 +1057,8 @@ def train(args):
                 grid, vec = to_tensors(obs, 'cpu')
                 if safety:
                     fatal = torch.as_tensor(info['fatal'] > 0)
+                if imitating:
+                    demo_action = torch.as_tensor(info['demo_action'], dtype=torch.long)
 
             with torch.no_grad():
                 z, _ = agent.step_features(grid.to(device), vec.to(device), memory)
@@ -1028,6 +1093,10 @@ def train(args):
             if safety:
                 b_fatal = buf_fatal.reshape(batch, 6).to(device)
                 safety_stats = [float(b_fatal.any(-1).float().mean()), 0.0, 0]
+            if bc_demos is not None:
+                bc_stats = [0.0, 0.0, 0]
+            if imitating:
+                b_demo = buf_demo.reshape(-1).to(device)
             if args.recurrent:
                 sequence_indices = torch.arange(batch).view(T // seq, seq, N).transpose(1, 2)
                 sequence_indices = sequence_indices.reshape(-1, seq)
@@ -1049,6 +1118,12 @@ def train(args):
                         z = agent._features(b_grid[idx], b_vec[idx])
                     _, logp, ent, val = agent.action_value(z, b_act[idx],
                                                            detach_critic=args.detach_critic)
+                    if imitating:              # demonstration steps: imitation only
+                        label = b_demo[idx]
+                        shown = label >= 0     # -2: replayed without a label; -1: the policy's own step
+                        own = label == -1
+                        z_demo, z, idx = z[shown], z[own], idx[own]
+                        logp, ent, val = logp[own], ent[own], val[own]
                     ratio = (logp - b_logp[idx]).exp()
                     a = b_adv[idx]
                     a = (a - a.mean()) / (a.std() + 1e-8)
@@ -1056,6 +1131,13 @@ def train(args):
                     v_loss = 0.5 * ((val - b_ret[idx]) ** 2).mean()
                     entropy = ent.mean()
                     loss = pg + args.vf_coef * v_loss - args.ent_coef * entropy
+                    if imitating and shown.any() and not warming:
+                        lp = torch.log_softmax(agent.actor(z_demo), -1)
+                        bc = nn.functional.nll_loss(lp, label[shown])
+                        loss = loss + bc_coef * bc
+                        bc_stats[0] += bc.item()
+                        bc_stats[1] += (lp.argmax(-1) == label[shown]).float().mean().item()
+                        bc_stats[2] += 1
                     if kick_coef:
                         with torch.no_grad():
                             t_logp = torch.log_softmax(
@@ -1116,6 +1198,8 @@ def train(args):
                       + (f' kick {kick_coef:.3f}/{kick_kl.item():.3f}' if kick_kl is not None else '')
                       + (f' fatal {safety_stats[0]:.3f}/{safety_stats[1] / max(1, safety_stats[2]):.3f}'
                          f' safety {safety_coef:.3f}' if safety else '')
+                      + (f' bc {bc_coef:.3f}/{bc_stats[0] / max(1, bc_stats[2]):.3f}'
+                         f' acc {bc_stats[1] / max(1, bc_stats[2]):.2f}' if bc_demos is not None else '')
                       + (' warmup' if warming else '')
                       + (f' eval {eval_train}/{eval_test}' if eval_train != '' else ''),
                       flush=True)
@@ -1134,6 +1218,9 @@ def train(args):
                                rnd_error=predictor_loss.item())
                 if replay is not None:
                     rec.update(plr=replay.stats())
+                if bc_demos is not None:
+                    rec.update(demo_bc_coef=bc_coef, demo_bc_loss=bc_stats[2] and bc_stats[0] / bc_stats[2],
+                               demo_bc_accuracy=bc_stats[2] and bc_stats[1] / bc_stats[2])
                 if safety:
                     rec.update(safety_critical=safety_stats[0], safety_coef=safety_coef,
                                safety_p_fatal=safety_stats[1] / max(1, safety_stats[2]))

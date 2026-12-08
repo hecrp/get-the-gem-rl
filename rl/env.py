@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 
 import gymnasium as gym
@@ -199,6 +200,17 @@ def respawn_in_room(game: Game) -> bool:
     return True
 
 
+def respawn_at_start(game: Game) -> bool:
+    """Restart rule: put a dead player back at the level's spawn, alive and
+    at rest, with the gem back in place and the exit closed. Only the clock
+    (``step_count``, which also drives the movers) keeps running."""
+    snapshot = game.save_state()
+    game.reset()
+    game.load_state(replace(game.save_state(), step_count=snapshot.step_count,
+                            rng_state=snapshot.rng_state))
+    return True
+
+
 def _rasterize(level: Level, pad_x: int, pad_y: int, cell_size: int) -> np.ndarray:
     """Static tile channels of ``level`` with a ``pad`` border, shape (C, H, W).
 
@@ -294,7 +306,9 @@ class GemEnv(gym.Env):
         death costs ``death_penalty`` and puts the player back at the entry
         of its room (``respawn_in_room``) against the same clock;
         ``info["respawned"]`` marks that step. Levels without rooms are
-        unaffected.
+        unaffected. ``"start"``: a death puts the player back at the spawn
+        with the gem in place (``respawn_at_start``) against the same clock,
+        on any level; the gem's reward is paid once per episode.
     max_steps:
         Engine-step limit, as in ``Game`` (default: the level's own, else 1800).
     """
@@ -327,8 +341,8 @@ class GemEnv(gym.Env):
             raise ValueError("render_mode: expected None or 'rgb_array'")
         if view not in ('follow', 'full_small'):
             raise ValueError("view: expected 'follow' or 'full_small'")
-        if respawn not in (None, 'room'):
-            raise ValueError("respawn: expected None or 'room'")
+        if respawn not in (None, 'room', 'start'):
+            raise ValueError("respawn: expected None, 'room' or 'start'")
 
         self._levels = levels
         self._sample_level = _level_source(levels)
@@ -494,7 +508,8 @@ class GemEnv(gym.Env):
             reward += self.win_reward
         elif result.dead:
             reward -= self.death_penalty
-        respawned = bool(result.dead and self.respawn == 'room' and respawn_in_room(game))
+        respawned = bool(result.dead and (self.respawn == 'room' and respawn_in_room(game)
+                                          or self.respawn == 'start' and respawn_at_start(game)))
         dead = result.dead and not respawned
         terminated = result.won or dead or (result.timeout and self.terminal_clock)
         if self.distance_shaping:

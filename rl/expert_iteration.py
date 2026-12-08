@@ -53,10 +53,12 @@ def _agent(run, space=None):
     return _CACHE[key]
 
 
-def _setup(run, preset, seed):
+def _setup(run, preset, seed, dial=None):
     from rl.ladder import level_for
     from rl.ppo import make_vec_env
     cfg = _config(run)
+    if dial is not None:                    # a run trained with --risk-dial plays at this setting
+        cfg.risk_dial_fixed = dial
     level = level_for(preset, seed)
     vec = make_vec_env([level], 1, cfg)
     env = vec.envs[0]
@@ -314,7 +316,7 @@ RESPAWN_BACK = 15         # decisions: respawn on a grounded state at least 1 s 
 @torch.no_grad()
 def evaluate_episode(job):
     """One panel episode of the network alone. ``job`` is ``(run, preset, seed,
-    out[, temperature[, respawn[, clock]]])``; ``clock`` scales the level's
+    out[, temperature[, respawn[, clock[, dial]]]]])``; ``clock`` scales the level's
     engine-step limit (1 = as generated). With ``respawn`` a death does not end the
     episode: the player is put back, still alive and keeping the gem, and
     plays on against the same clock. ``'back'`` (or True) puts it on the last
@@ -335,14 +337,17 @@ def evaluate_episode(job):
     respawn = rest[1] if len(rest) > 1 else False
     respawn = 'back' if respawn is True else (respawn or None)
     clock = rest[2] if len(rest) > 2 else 1.0
+    dial = rest[3] if len(rest) > 3 else None
     path = Path(out) / f'{preset}_{seed}.json'
     if path.exists():
         return json.loads(path.read_text())
     torch.set_num_threads(1)
-    if run == 'planner':
-        return _planner_episode(preset, seed, path)
     try:
-        level, vec, env, obs = _setup(run, preset, seed)
+        if run == 'planner':
+            return _planner_episode(preset, seed, path)
+        if run == 'route':
+            return _route_episode(preset, seed, path)
+        level, vec, env, obs = _setup(run, preset, seed, dial)
     except (GenerationError, GenerationErrorV2, GenerationErrorRooms) as e:
         row = dict(seed=seed, preset=preset, outcome='unbuildable', gem=False, error=str(e))
         path.write_text(json.dumps(row))
@@ -352,7 +357,7 @@ def evaluate_episode(job):
     if clock != 1.0:
         game.max_steps = max(1, round(game.max_steps * clock))
     # the rule is the evaluation's, not the run's (a run trained with --room-respawn)
-    env.unwrapped.respawn = 'room' if respawn == 'room' else None
+    env.unwrapped.respawn = respawn if respawn in ('room', 'start') else None
     from rl.env import room_of
     rooms = level._metadata['rooms'] if room_of(level, 0, 0) is not None else None
     reached = 0
@@ -399,6 +404,8 @@ def evaluate_episode(job):
                frames=game.step_count)
     if respawn:
         row.update(deaths=deaths, deaths_before_win=deaths if game.is_won else None)
+    if dial is not None:
+        row['dial'] = dial
     if rooms:
         row.update(rooms=len(rooms), rooms_reached=reached + 1)
     vec.close()
@@ -421,11 +428,27 @@ def _planner_episode(preset, seed, path):
     return row
 
 
+def _route_episode(preset, seed, path):
+    """The full-map, time-aware route planner (``rl.route_planner``) alone on
+    the same map: an upper reference that knows the whole level."""
+    from pcg import ALL_PRESETS, LevelDistribution
+    from rl.route_planner import solve
+    from rl.v2_diagnosis import layout
+    level = LevelDistribution(ALL_PRESETS[preset], seed).get(0)
+    result = solve(level)
+    row = dict(seed=seed, preset=preset, layout=layout(level), hash=level_hash(level),
+               outcome=result['outcome'], gem=result['gem_frame'] is not None,
+               gem_frame=result['gem_frame'], frames=result['frames'],
+               expanded=result['expanded'], seconds=result['seconds'])
+    path.write_text(json.dumps(row))
+    return row
+
+
 def evaluate(a):
     from collections import Counter
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    jobs = [(a.model, preset, seed, str(out), a.temperature, a.respawn, a.clock)
+    jobs = [(a.model, preset, seed, str(out), a.temperature, a.respawn, a.clock, a.dial)
             for preset, start, count in _panels(a.panel) for seed in range(start, start + count)]
     with ProcessPoolExecutor(a.workers) as pool:
         rows = list(pool.map(evaluate_episode, jobs))
@@ -465,15 +488,19 @@ def main(argv=None):
     t.add_argument('--device', default='mps')
     t.add_argument('--seed', type=int, default=1)
     e = sub.add_parser('evaluate')
-    e.add_argument('--model', required=True, help="run folder, or 'planner' for the fair planner alone")
+    e.add_argument('--model', required=True, help="run folder, 'planner' for the fair planner alone, or 'route' for the "
+                   "full-map route planner")
     e.add_argument('--panel', nargs='+', required=True, help='PRESET:START_SEED:COUNT')
     e.add_argument('--workers', type=int, default=8)
     e.add_argument('--temperature', type=float, default=1.0,
                    help='sample from softmax(logits / T); 0 = greedy (argmax)')
-    e.add_argument('--respawn', nargs='?', const='back', default=None, choices=('back', 'room'),
+    e.add_argument('--respawn', nargs='?', const='back', default=None, choices=('back', 'room', 'start'),
                    help="a death does not end the episode (same clock): 'back' (the default when "
                         "given bare) puts the player on an earlier grounded state, 'room' at the "
-                        "entry of its room in room-chain levels")
+                        "entry of its room in room-chain levels, 'start' back at the spawn with the "
+                        "gem in place (the restart rule)")
+    e.add_argument('--dial', type=float, default=None,
+                   help='risk dial of a run trained with --risk-dial (rl.risk_dial)')
     e.add_argument('--clock', type=float, default=1.0,
                    help="scale every level's engine-step limit (network episodes only)")
     e.add_argument('--out', required=True)

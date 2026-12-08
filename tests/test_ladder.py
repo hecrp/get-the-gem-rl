@@ -58,7 +58,7 @@ def test_an_unbuildable_variant_is_recorded_not_raised(tmp_path, monkeypatch):
     from pcg.generator_v2 import GenerationError
     from rl import expert_iteration
 
-    def fail(run, preset, seed):
+    def fail(run, preset, seed, dial=None):
         raise GenerationError('no valid level')
     monkeypatch.setattr(expert_iteration, '_setup', fail)
     row = expert_iteration.evaluate_episode(('run', 'v2_huge.easy_jumps', 3, str(tmp_path)))

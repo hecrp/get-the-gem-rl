@@ -21,12 +21,13 @@ import gymnasium as gym
 import numpy as np
 
 
-def make_env(args, source, index=0, demos=None, safety=False):
+def make_env(args, source, index=0, demos=None, safety=False, replay=None):
     from .env import GemEnv
     from .places import wrap_places
     env = GemEnv(levels=source, frame_skip=args.frame_skip,
                  terminal_clock=getattr(args, 'terminal_clock', False),
-                 respawn='room' if getattr(args, 'room_respawn', False) else None,
+                 respawn='room' if getattr(args, 'room_respawn', False) else (
+                     'start' if getattr(args, 'start_respawn', False) else None),
                  bounded_goal=getattr(args, 'bounded_goal', False),
                  coarse_view=getattr(args, 'coarse_view', False),
                  mover_view=getattr(args, 'mover_view', False),
@@ -36,13 +37,20 @@ def make_env(args, source, index=0, demos=None, safety=False):
                  step_penalty=args.step_penalty, goal_vector=not args.no_goal_vector,
                  distance_shaping=args.distance_shaping,
                  shaping_gamma=args.gamma if getattr(args, 'discounted_shaping', False) else None)
+    if getattr(args, 'risk_dial', 0):           # one network, several play styles (rl.risk_dial)
+        from .risk_dial import RiskDial
+        env = RiskDial(env, args.risk_dial, args.risk_dial_values, seed=[args.seed, index, 11],
+                       fixed=getattr(args, 'risk_dial_fixed', None))
     env = wrap_places(env, vars(args))
     if demos:
         from .demo_start import DemoStart
-        env = DemoStart(env, demos, args.demo_start_prob, seed=[args.seed, index])
+        env = DemoStart(env, demos, args.demo_start_prob, seed=[args.seed, index], levels=source)
     if safety:                                  # fatal-action labels (rl.safety)
         from .safety import SafetyLabels
         env = SafetyLabels(env, args.safety_horizon)
+    if replay is not None:                      # demonstrations for an imitation loss
+        from .demo_start import DemoReplay
+        env = DemoReplay(env, replay or None, seed=[args.seed, index, 7], levels=source)
     return env
 
 
@@ -204,17 +212,23 @@ def secondary_count(n, args):
     return n // 2 if k is None else k
 
 
-def vector_env(levels, n, args, *, secondary=None, demos=None, workers=0, safety=False):
+def vector_env(levels, n, args, *, secondary=None, demos=None, workers=0, safety=False,
+               replay=None, replay_envs=0):
     """``n`` environments over ``levels``, the first ``secondary_count`` over
     ``secondary`` if given (half by default): in-process when ``workers`` is 0,
-    else spread over ``workers`` processes."""
+    else spread over ``workers`` processes. With ``replay`` (a list of
+    demonstrations) the last ``replay_envs`` environments play them
+    (``rl.demo_start.DemoReplay``) and the others report ``demo_action = -1``."""
     sources = [levels] * n
     groups = ()
     if secondary is not None:
         k = secondary_count(n, args)
         sources[:k] = [secondary] * k
         groups = (k,)
-    fns = [partial(make_env, args, source, i, demos, safety) for i, source in enumerate(sources)]
+    plays = [None] * n
+    if replay is not None:
+        plays = [replay if i >= n - replay_envs else [] for i in range(n)]
+    fns = [partial(make_env, args, source, i, demos, safety, plays[i]) for i, source in enumerate(sources)]
     if workers and workers > 1:
         return GroupedVecEnv(fns, workers, groups)
     return sync_vector(fns)
