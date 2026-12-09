@@ -12,7 +12,7 @@ Reference documentation for **Get the Gem**, a deterministic platformer built as
 | [Levels](levels.md) | JSON level format (v1–v3), tile characters, the nine built-in levels, solutions and packs |
 | [Procedural generation](procedural-generation.md) | The `pcg/` generator: how it works, presets, seeds, distributions and metrics |
 | [Rendering](rendering.md) | The pygame renderer: views, frame shapes, palette, cost and caching |
-| [Reinforcement learning](reinforcement-learning.md) | `GemEnv`, observations, rewards, the PPO baseline and first results |
+| [Reinforcement learning](reinforcement-learning.md) | `GemEnv`, observations and rewards; the final network, how to reproduce it, and the research log |
 | [Dashboard](dashboard.md) | The local web dashboard: replay wall, curves with confidence intervals, sweeps, heat maps, starting and stopping training |
 | [Race](race.md) | Playing against the network's ghost in the browser: rules, the pool of maps, records and statistics |
 | [Tools](tools.md) | `play.py` and the command-line tools: solver, validator, level packs, reports, benchmark |

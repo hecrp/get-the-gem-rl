@@ -7,7 +7,7 @@ python -m pytest -q                    # full suite (~3 min)
 python -m pytest -q -m "not slow"      # fast suite (~25 s)
 python -m pytest -m slow               # only the slow tests (solvability, large worlds)
 python -m tools.benchmark --steps 100000
-node --test tests/dashboard_js/        # front-end modules (optional, needs Node)
+node --test tests/dashboard_js/*.test.mjs   # front-end modules (optional, needs Node)
 ```
 
 The dashboard tests need `requirements-dashboard.txt` and are skipped without it; the `rl` tests need PyTorch.

@@ -12,6 +12,85 @@ obs, info = env.reset(seed=0)
 obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
 ```
 
+## The final network
+
+The network the game races against is `ft_s12`. It is a recurrent PPO policy (GRU) that sees only its local view, its own odometry and memory channels; no planner or simulator runs at play time. It plays chains of up to eight rooms with enemies and lifts under the game's restart rule: a death sends the player back to the first room and only the clock keeps running ([Restarting from the first room](#restarting-from-the-first-room)).
+
+On 1,764 fresh maps, never used for any choice, it wins 96.0 % ("Fresh maps: the final figure" under [Restarting from the first room](#restarting-from-the-first-room)):
+
+| Network | All presets | `rooms_mv_8_hard` |
+|---|---|---|
+| PPO with route imitation (`bc_anneal`) | 88.8 % | 79.1 % |
+| DAgger on deaths, round 2 | 91.3 % | 81.1 % |
+| **Round 2 fine-tuned with the restart rule (`ft_s12`)** | **96.0 %** | **91.6 %** |
+
+A second seed of the whole last stage, `ft_s13`, wins 95.7 % and 92.4 %.
+
+### Lineage
+
+Each run starts from the weights of the one before (`--init-from`). About 565M environment steps in all.
+
+| Runs | Maps | Steps | What it added |
+|---|---|---|---|
+| `places_large_v1/lifelong_s1` to `places_combo_v2/gru_win6_ks_s4` (10 runs) | `large`, then `huge` | 430M | Exploration from place novelty and path integration, then GRU memory ([Place novelty with path integration](#place-novelty-with-path-integration)) |
+| `ppo_demo_20261201/lm_control` | `v2_huge` | 20M | Landmark channels; the control arm of [starts from planner demonstrations](#starts-from-planner-demonstrations) |
+| `ppo_plr_20261201/uniform` | `v2_huge`, with 8 of 32 environments on `huge` | 20M | Uniform level sampling; the control arm of [prioritised level replay](#prioritised-level-replay) |
+| `ppo_rooms_20261203/rooms_hardmix` | `rooms_train` | 20M | [Room chains](#training-on-room-chains) |
+| `ppo_rooms_hard_20261203/hard_plain` | `rooms_train_hard` | 20M | [Harder room chains](#harder-room-chains) |
+| `ppo_rooms_mv_20261204/mv_plain` | `rooms_mv_train` | 25M | [Enemies and lifts](#rooms-with-enemies-and-lifts) |
+| `ppo_rooms_dagger2_20261207/dagger2_s12` | `rooms_mv_train` | 20M | [Route imitation](#imitating-the-route-planner) and [DAgger on deaths](#dagger-on-deaths) |
+| `ppo_rooms_start_20261208/ft_s12` | `rooms_mv_train` | 10M | The restart rule |
+
+### Recipe from `mv_plain`
+
+The steps after `mv_plain` (`runs/` is not in the repository). All training runs share these flags:
+
+```bash
+CACHE=runs/level_cache/rooms_mv_train_3000000_8000.levels
+COMMON=(--preset rooms_mv_train --start-seed 3000000 --num-levels 8000 --level-cache $CACHE
+  --no-goal-vector --coarse-view --mover-view --enemy-ahead --recurrent --sequence-length 16
+  --odometry --place-coef 0.02 --place-cell 32 --breadcrumbs --lifelong-cap 5 --explore-map --map-cell 64
+  --landmarks --place-after-gem 1 --win-reward 6 --gem-reward 3 --gamma 0.999 --lr 1.5e-4
+  --value-warmup 25 --threads 2 --env-workers 6 --log-every 25 --eval-every 1000
+  --eval-episodes 32 --ckpt-every 500)
+ROUTES=runs/route_demos_20261206/rooms_mv_train
+R1=runs/ppo_rooms_dagger_20261207/recovery          # round-1 recoveries
+R2=runs/ppo_rooms_dagger2_20261207/recovery_s12     # round-2 recoveries
+IMITATE=(--total-steps 20000000 --init-from runs/ppo_rooms_mv_20261204/mv_plain/model.pt
+  --safety-horizon 8 --safety-coef 1.0 --safety-steps 10000000
+  --demo-bc-envs 4 --demo-bc-coef 1.0 --demo-bc-steps 10000000)
+```
+
+1. Build the level cache:
+   `python -m pcg.level_cache build --preset rooms_mv_train --start-seed 3000000 --count 8000 --out $CACHE`.
+2. Collect route demonstrations from the planner. Seeds from 3,000,000 were stopped after about 1,500 levels, with 1,478 wins:
+   `python -m rl.route_planner --preset rooms_mv_train --start-seed 3000000 --count 3000 --out $ROUTES`.
+3. Train `bc_anneal`, which imitates the routes. It is only needed to collect the first round of recoveries:
+   `python -m rl.ppo "${COMMON[@]}" "${IMITATE[@]}" --seed 12 --demo-bc $ROUTES --runs-dir runs/ppo_rooms_bc_20261206 --name bc_anneal`.
+4. DAgger, round 1:
+   * `bc_anneal` plays 4,000 other training levels, and the planner plans a win from 8 and 24 decisions before each death:
+     `python -m rl.death_recovery --model runs/ppo_rooms_bc_20261206/bc_anneal --preset rooms_mv_train --start-seed 3002000 --count 4000 --level-cache $CACHE --cuts 8 24 --demos --out $R1`.
+   * Train `dagger_s12` the same way as step 3, with `--demo-bc $ROUTES $R1/demos`.
+5. DAgger, round 2:
+   * Collect recoveries again, this time with `--model` set to `dagger_s12` and `--out $R2`.
+   * Train `dagger2_s12` with `--demo-bc $ROUTES $R1/demos $R2/demos --demo-bc-weights 0.4 0.3 0.3`.
+6. Fine-tune with the restart rule. There is no imitation and no safety labels at this stage:
+   `python -m rl.ppo "${COMMON[@]}" --env-workers 4 --start-respawn --total-steps 10000000 --seed 12 --init-from runs/ppo_rooms_dagger2_20261207/dagger2_s12/model.pt --name ft_s12`.
+7. Evaluate on fresh seeds:
+   `python -m rl.expert_iteration evaluate --model runs/ppo_rooms_start_20261208/ft_s12 --respawn start --panel rooms_mv_4:76000000:256 rooms_mv_8:76000000:512 rooms_mv_8_hard:76000000:512 rooms_var_8:76000000:256 rooms_8_max:76000000:256 --out OUT`.
+
+On a 14-core Apple M4 Pro, two 20M runs side by side take about 4 hours, the 10M fine-tune about 1.3 hours, and a recovery collection about an hour.
+
+### Dead ends
+
+These experiments are kept below as part of the record. None of them is on the path above.
+
+* **[A risk dial](#a-risk-dial).** The network ignores the dial.
+* **Round 1 of DAgger alone.** It gave no clear gain; round 2, with more recoveries in the mix, did.
+* **The whole round-2 recipe retrained with the restart rule** (`start_s12`, `start_s13`). It does as well as the 10M fine-tune, for twice the steps.
+* **[Starts from planner demonstrations](#starts-from-planner-demonstrations)** on `v2_huge`. They added nothing over the control arm; the landmark channels were what helped.
+* **[Prioritised level replay](#prioritised-level-replay).** It tied uniform sampling, so the uniform arm went forward.
+
 ## `GemEnv`
 
 ```python
@@ -159,9 +238,9 @@ Across 64 fresh `small` maps per seed, the control won 161 of 192 games, the det
 - **Never expose `metadata.waypoints`.** It is the critical path of the level, and handing it to the agent gives the route away.
 - **Frames cost far more than steps.** With pixel observations, drawing dominates throughput (see [Rendering](rendering.md#frame-cost)).
 
-## Not yet
+## Research log
 
-Independent pretraining seeds for the transfer experiment, pixel-based training, level editing for curricula (ACCEL-style `mutate`), and packaging as an installable library.
+The experiments in the order they were run, dead ends included. [The final network](#the-final-network) gives the path that worked.
 
 ### Mixed-size fine-tuning
 
@@ -1185,7 +1264,7 @@ Room respawn. Win %, then median frames on the maps every arm won (190 to 231 pe
 
 This is the rule chosen for the game, for a race against the clock. A death puts the player back at the spawn, alive and at rest, with the gem back in place and the exit closed. Only the clock keeps running: `step_count`, which also drives the movers. A death therefore never ends the episode. The only loss is running out of time, and the frames of a win include every failed attempt.
 
-* **In the engine.** `rl.env.respawn_at_start` saves the state, resets the game and loads the fresh state with the old `step_count` and RNG state. `GemEnv(respawn='start')` applies it.
+* **In the engine.** `game.rules.restart_keep_clock` saves the state, resets the game and loads the fresh state with the old `step_count` and RNG state. `GemEnv(respawn='start')` applies it through `rl.env.respawn_at_start`, and `game.replay.simulate(respawn='start')` replays a run under the same rule.
 * **For evaluation.** `rl.expert_iteration evaluate --respawn start` counts the deaths through `info['respawned']`.
 * **For training.** `rl.ppo --start-respawn` sets the same rule; it cannot be combined with `--room-respawn`.
 * **The gem's reward is paid once.** `_had_gem` stays set after a restart, so a network cannot farm it by picking the gem up again.
@@ -1226,7 +1305,9 @@ Win % with the restart rule:
 
   Every failed attempt counts toward these frames.
 * **The dial network wins less.** At d = 1 it wins 72.7 % on `rooms_mv_8_hard` and 79.5 % on `rooms_mv_8`, below `bc_anneal_s12`. It was trained with room respawn, which puts a dying network back close to where it died. Under the restart rule, a death costs the whole run so far.
-* **Where they get stuck.** 24 `rooms_mv_8_hard` maps are lost by all four of `anneal10_hi`, `bc_anneal` s12 to s14. On most of them every network stops in the same room. Images of four of them are in `outputs/hard_maps/`, drawn with each mover's path: a climb from a floor gap past a floor enemy, a lift timed against an enemy on the next ledge, a long vertical map.
+* **Where they get stuck.** 24 `rooms_mv_8_hard` maps are lost by all four of `anneal10_hi`, `bc_anneal` s12 to s14. On most of them every network stops in the same room. Images of four of them are in `research_notes/rooms/hard/`, drawn with each mover's path by `research_notes/rooms/render_hard.py`: a climb from a floor gap past a floor enemy, a lift timed against an enemy on the next ledge, a long vertical map.
+
+  ![rooms_mv_8_hard seed 70000014: eight rooms with enemies (purple) and lifts (orange), each mover's path drawn as a line; the room where every network stops is outlined in red](../research_notes/rooms/hard/70000014_map.png)
 
 **Training with the restart rule** (`runs/ppo_rooms_start_20261208/queue.sh`). Three networks:
 
@@ -1294,3 +1375,7 @@ In practice, with two 32-environment runs side by side (6 workers each), each ru
 The `sps` column is cumulative and includes in-training evaluations. With `--eval-every 200`, those evaluations took most of the wall time. Each one plays 32 training and 32 held-out `v2_huge` episodes in one in-process vector env, and the held-out levels are generated on the spot. With `--eval-every 1000`, two runs side by side sustain about 3,400 steps/s each, or 6,800 for the machine, against 2,100 with evaluations every 200 updates. Run 20M steps with `--eval-every 1000` or more, and judge the model on the evaluation panels afterwards.
 
 What remains per step is the round trip to the GPU (about 3.5 ms for a batch of 32 on MPS) and the Python engine (about 0.25 ms per environment and decision).
+
+## Not yet
+
+Independent pretraining seeds for the transfer experiment, pixel-based training, level editing for curricula (ACCEL-style `mutate`), and packaging as an installable library. On room chains: fewer deaths under the restart rule, and human race times against `ft_s12` ([Racing the network](race.md)).
