@@ -1256,6 +1256,31 @@ Bold is p ≤ 0.011 (sign test). `start_s12` on `rooms_mv_8_hard` gives p = 0.07
   * `ft_s12` and `start_s13` match round 2 on win rate on every preset. `start_s12` loses 6.6 points on `rooms_mv_8_hard` (+29/−46, p = 0.06).
   * On the maps they win, they are faster than round 2 on `rooms_mv_8` and `rooms_mv_8_hard`: 58 to 66 % of maps, p ≤ 0.023 in five of six comparisons.
 
+**Fresh maps: the final figure** (`runs/closing_20261208/queue.sh`). `ft_s12` was picked on the development panel, so its lead there could be partly luck of the draw. Two checks remove that:
+
+* **Replication.** `ft_s13` is `dagger2_s13` fine-tuned the same way, with seed 13.
+* **Fresh seeds.** Five networks play seeds 76000000 and up under the restart rule. No choice was ever made on those maps. The set is 256 maps per preset, and 512 on `rooms_mv_8` and `rooms_mv_8_hard`; 1,764 are buildable.
+
+Win %, then deaths per episode. Median frames below are on the 1,412 maps all five won.
+
+| Preset | `bc_anneal` s12 | Round 2 s12 / s13 | Fine-tune s12 / s13 | Fine-tune s12 vs round 2 s12; s13 vs s13 |
+|---|---|---|---|---|
+| `rooms_mv_4` | 94.1 · 0.20 | 96.5 / 95.3 · 0.17 / 0.16 | **98.4 / 98.0** · 0.38 / 0.37 | +8/−3; +9/−2 |
+| `rooms_mv_8` | 87.0 · 0.57 | 92.9 / 89.1 · 0.45 / 0.52 | **96.8 / 94.9** · 0.93 / 0.91 | **+28/−9**; **+40/−11** |
+| `rooms_mv_8_hard` | 79.1 · 0.94 | 81.1 / 81.2 · 1.12 / 1.11 | **91.6 / 92.4** · 1.64 / 1.57 | **+70/−16**; **+77/−20** |
+| `rooms_var_8` | 98.8 · 0.02 | 98.4 / 100 · 0.02 / 0.00 | 98.4 / 99.2 · 0.02 / 0.02 | +3/−3; +0/−2 |
+| `rooms_8_max` | 96.9 · 0.16 | 96.9 / 98.8 · 0.10 / 0.05 | 98.4 / 98.0 · 0.23 / 0.10 | +7/−3; +2/−4 |
+| All 1,764 | 88.8 | 91.3 / 90.6 | **96.0 / 95.7** | **+116/−34**; **+128/−39** |
+
+Bold is p ≤ 0.003 (sign test). On all maps, `ft_s12` beats `bc_anneal` by +152/−26.
+
+* **The lead holds on fresh maps, and grows on the hardest preset.** On `rooms_mv_8_hard` it is 10 to 11 points over round 2 (p < 10⁻⁸), against 7 on the development panel.
+* **It replicates.** `ft_s13` gains as much over its own parent, and the two seeds tie: +50/−45 for s12 on all maps, +24/−28 on `rooms_mv_8_hard`. On the development panel `ft_s13` also matches `ft_s12`: 95.3 against 95.9 % with the rule, 80.7 against 80.2 % in plain play, with no preset significant.
+* **The ladder is clean.** Imitation alone wins 88.8 %, DAgger on deaths 91 %, and the fine-tune with the rule 96 %.
+* **Speed is unchanged and deaths are up.** The median frames of common wins are within 2 % across all five networks, for example 1,410 to 1,438 on `rooms_mv_8_hard`. The fine-tunes die 1.6 times per episode there, against 1.1. On `rooms_var_8` and `rooms_8_max` every network is at 97 to 100 %, so there is nothing to gain.
+
+`ft_s12` is the network to race against. The dashboard's Research tab shows these maps as the panel "Mapas nuevos con reinicio".
+
 ### Training throughput
 
 A profile of PPO on `v2_huge` showed most of the wall time going to level generation: a `v2_huge` level takes about two seconds to generate, and with `--num-levels 0` every reset generates one. Three changes remove that and other overheads without changing what is learned (a 20-update run gives the same returns to the last digit):
