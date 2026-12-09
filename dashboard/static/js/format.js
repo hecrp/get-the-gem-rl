@@ -56,7 +56,8 @@ export function sourceLabel(source) {
     case 'reference': return 'solución de referencia';
     case 'scripted': return 'política scripted';
     case 'random': return 'política aleatoria';
-    case 'human': return 'humano';
+    case 'human': return source.player ? `humano: ${source.player}` : 'humano';
+    case 'ghost': return `IA ${source.model_id}`;
     default: return source.kind;
   }
 }

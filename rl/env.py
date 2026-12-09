@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
-from dataclasses import replace
 from pathlib import Path
 
 import gymnasium as gym
@@ -22,6 +21,7 @@ from game.collision import overlaps
 from game.entities import Rect
 from game.constants import FROM_LEVEL, SCREEN_HEIGHT, SCREEN_WIDTH, TILE_SIZE
 from game.game import _probe_grounded
+from game.rules import restart_keep_clock, room_of
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILTIN_LEVELS = tuple(ROOT / 'levels' / f'level_{i:03d}.json' for i in range(1, 10))
@@ -166,26 +166,6 @@ def level_ref(hint, level: Level) -> dict:
     return {'kind': 'custom', 'hash': digest}
 
 
-def room_of(level: Level, x: float, y: float) -> int | None:
-    """Index of the room (``metadata["rooms"]`` of a ``pcg.rooms`` level) that
-    contains the point ``(x, y)`` in px, else the nearest one; None if the
-    level has no rooms."""
-    meta = level._metadata
-    if (meta.get('generator') or {}).get('kind') != 'pcg_rooms':
-        return None                     # v2 levels have an unrelated "rooms" entry
-    rooms = meta['rooms']
-    best, best_d = 0, math.inf
-    for i, room in enumerate(rooms):
-        c0, r0, w, h = room['box']
-        x0, y0, x1, y1 = c0 * TILE_SIZE, r0 * TILE_SIZE, (c0 + w) * TILE_SIZE, (r0 + h) * TILE_SIZE
-        if x0 <= x < x1 and y0 <= y < y1:
-            return i
-        d = math.hypot(x - min(max(x, x0), x1), y - min(max(y, y0), y1))
-        if d < best_d:
-            best, best_d = i, d
-    return best
-
-
 def respawn_in_room(game: Game) -> bool:
     """Checkpoint rule of room-chain levels: put a dead player back, alive and
     at rest, at the entry of the room it died in. The clock, the gem and the
@@ -201,13 +181,9 @@ def respawn_in_room(game: Game) -> bool:
 
 
 def respawn_at_start(game: Game) -> bool:
-    """Restart rule: put a dead player back at the level's spawn, alive and
-    at rest, with the gem back in place and the exit closed. Only the clock
-    (``step_count``, which also drives the movers) keeps running."""
-    snapshot = game.save_state()
-    game.reset()
-    game.load_state(replace(game.save_state(), step_count=snapshot.step_count,
-                            rng_state=snapshot.rng_state))
+    """Restart rule (``game.rules.restart_keep_clock``): back to the spawn with
+    the gem in place, against the same clock. Always True."""
+    restart_keep_clock(game)
     return True
 
 

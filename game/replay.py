@@ -11,7 +11,7 @@ end reason are observed from the outside.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Iterator, Sequence
 
@@ -21,6 +21,7 @@ from .constants import DEFAULT_MAX_STEPS, FROM_LEVEL
 from .game import Game
 from .level import Level, level_hash
 from .physics import PhysicsConfig
+from .rules import RoomTimes, restart_keep_clock
 
 # Bits of ``Trajectory.flags`` (one integer per recorded state).
 GROUNDED, GEM_COLLECTED, DEAD, WON, EXIT_OPEN = (1, 2, 4, 8, 16)
@@ -86,13 +87,20 @@ class Trajectory:
     win_step: int | None
     death_xy: tuple[float, float] | None
     final_state: object             # game.GameState
+    # Only with ``respawn='start'`` (None otherwise):
+    deaths: int | None = field(default=None, compare=False)
+    room_frames: tuple | None = field(default=None, compare=False)   # game.rules.RoomTimes
 
     def outcome(self) -> dict:
         """The replay ``outcome`` block without ``return``."""
-        return {'result': self.result, 'end_reason': self.end_reason,
-                'engine_steps': self.engine_steps, 'env_steps': self.env_steps,
-                'gem_step': self.gem_step, 'win_step': self.win_step,
-                'death_xy': None if self.death_xy is None else list(self.death_xy)}
+        out = {'result': self.result, 'end_reason': self.end_reason,
+               'engine_steps': self.engine_steps, 'env_steps': self.env_steps,
+               'gem_step': self.gem_step, 'win_step': self.win_step,
+               'death_xy': None if self.death_xy is None else list(self.death_xy)}
+        if self.deaths is not None:
+            out['deaths'] = self.deaths
+            out['room_frames'] = list(self.room_frames)
+        return out
 
 
 def _flags(game: Game) -> int:
@@ -114,7 +122,7 @@ def first_hazard(level: Level, x: float, y: float, w: float, h: float) -> int | 
 
 def simulate(level: Level, actions_rle, *, frame_skip: int = 1,
              max_steps=FROM_LEVEL, physics: PhysicsConfig | None = None,
-             record: bool = True) -> Trajectory:
+             record: bool = True, respawn: str | None = None) -> Trajectory:
     """Replay ``actions_rle`` (RLE over env steps) on ``level``.
 
     Each env step holds its action for ``frame_skip`` engine steps and stops at
@@ -122,9 +130,19 @@ def simulate(level: Level, actions_rle, *, frame_skip: int = 1,
     ends are ignored; if the actions run out first the result is
     ``'incomplete'`` (not an error). ``record=False`` skips the per-step
     positions and flags (for bulk sweeps) but still reports every event.
+
+    ``respawn='start'`` plays the restart rule exactly as ``GemEnv`` with
+    ``respawn='start'`` does: a death ends the env step it happens in, the
+    player is put back at the spawn against the same clock
+    (``game.rules.restart_keep_clock``) and the next action starts on the next
+    frame. Only a win or the time limit end the episode. Each death adds a
+    ``death`` event (with its cause and position) and a ``respawn`` event, and
+    the trajectory also counts ``deaths`` and ``room_frames``.
     """
     if type(frame_skip) is not int or frame_skip < 1:
         raise ValueError('frame_skip: expected a positive integer')
+    if respawn not in (None, 'start'):
+        raise ValueError("respawn: expected None or 'start'")
     game = Game(level, max_steps=max_steps, physics=physics)
     p = game.player
     xy: list[float] = []
@@ -136,6 +154,8 @@ def simulate(level: Level, actions_rle, *, frame_skip: int = 1,
     gem_step = win_step = None
     env_steps = 0
     door_level = level.win_condition == 'exit_with_gem'
+    deaths = 0
+    rooms = RoomTimes(game) if respawn else None
     for action in rle_decode(actions_rle):
         if game.is_done:
             break
@@ -148,8 +168,17 @@ def simulate(level: Level, actions_rle, *, frame_skip: int = 1,
             if gem_step is None and game._gem_collected:
                 gem_step = game.step_count
                 events.append({'t': gem_step, 'type': 'gem'})
+            if rooms is not None:
+                rooms.observe(game)
             if result.done:
                 break
+        if respawn and game.is_dead:
+            deaths += 1
+            events.append({'t': game.step_count, 'type': 'death', 'cause': game.end_reason,
+                           'x': p.x, 'y': p.y})
+            restart_keep_clock(game)
+            p = game.player
+            events.append({'t': game.step_count, 'type': 'respawn'})
     reason = game.end_reason
     death_xy = None
     if reason == 'won':
@@ -172,7 +201,9 @@ def simulate(level: Level, actions_rle, *, frame_skip: int = 1,
                       engine_steps=game.step_count, env_steps=env_steps,
                       result=result, end_reason=reason, gem_step=gem_step,
                       win_step=win_step, death_xy=death_xy,
-                      final_state=game.get_state())
+                      final_state=game.get_state(),
+                      deaths=deaths if respawn else None,
+                      room_frames=tuple(rooms.frames) if respawn else None)
 
 
 def resolved_max_steps(level: Level, max_steps=FROM_LEVEL):
@@ -189,7 +220,7 @@ def simulate_replay(replay: dict, level: Level, record: bool = True) -> Trajecto
     max_steps = env.get('max_steps', FROM_LEVEL)
     return simulate(level, replay['actions'], frame_skip=env.get('frame_skip', 1),
                     max_steps=max_steps, physics=physics_from_dict(env.get('physics')),
-                    record=record)
+                    record=record, respawn=env.get('respawn'))
 
 
 def reference_replays(solutions_dir, levels_dir=None) -> list[dict]:

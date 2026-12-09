@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pygame
 
-from game import Action, Game
+from game import Game
+from game.actions import keys_to_action
 from rendering import PygameRenderer, ViewConfig, ViewMode
 
 def _discover_levels() -> tuple[Path, ...]:
@@ -33,15 +34,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     else:
         args.level = Path(args.level).expanduser().resolve()
     return args
-
-
-def keys_to_action(left: bool, right: bool, jump: bool) -> Action:
-    """Opposite directions cancel; holding jump uses the engine's normal semantics."""
-    if left == right:
-        return Action.JUMP if jump else Action.NOOP
-    if left:
-        return Action.LEFT_JUMP if jump else Action.LEFT
-    return Action.RIGHT_JUMP if jump else Action.RIGHT
 
 
 def _canvas_size(view: ViewConfig, level) -> tuple[int, int]:

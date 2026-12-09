@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILTIN_DIR = ROOT / 'levels'
 SOLUTIONS_DIR = BUILTIN_DIR / 'solutions'
 REFERENCE_RUN = '_reference'
+RACE_DIR = 'race'                    # <runs>/race is the race's data, not a run
 
 # Config keys that do not define an experiment (default grouping).
 NON_EXPERIMENT_KEYS = {
@@ -453,6 +454,7 @@ class Store:
     def __init__(self, runs_dir, demo: bool = False, cache_bytes: int = 256 << 20):
         self.runs_dir = Path(runs_dir)
         self.demo = demo
+        self.virtual: dict = {}              # run name -> (n -> replay record or None)
         self.runs: dict[str, Run] = {}
         self.index = ReplayIndex(self)
         self.reference = reference_replays(SOLUTIONS_DIR, BUILTIN_DIR)
@@ -468,7 +470,8 @@ class Store:
     def run_names(self) -> list[str]:
         try:
             names = [p.name for p in self.runs_dir.iterdir()
-                     if p.is_dir() and not p.name.startswith(('_', '.'))]
+                     if p.is_dir() and not p.name.startswith(('_', '.'))
+                     and p.name != RACE_DIR]
         except OSError:
             names = []
         return sorted(names)
@@ -586,6 +589,8 @@ class Store:
 
     def replay(self, run: str, n: str) -> dict | None:
         """Full replay record (with actions)."""
+        if run in self.virtual:
+            return self.virtual[run](n)
         if run == REFERENCE_RUN:
             for rec in self.reference:
                 if n in (f"level_{rec['n']:03d}", str(rec['n']), f"{rec['n']:04d}"):
@@ -657,7 +662,9 @@ class Store:
             'hazards': [[h.x, h.y, h.w, h.h] for h in level.hazards],
             'ref': ref, 'drift': drift, 'source': level.to_dict(),
         }
-        if level._metadata.get('generator') and level.tiles is not None:
+        generator = level._metadata.get('generator')
+        # (the metrics describe one climbing world: room chains have none)
+        if generator and generator.get('kind') != 'pcg_rooms' and level.tiles is not None:
             from pcg import metrics
             m = metrics(level)
             data['metrics'] = {k: getattr(m, k) for k in m.__dataclass_fields__}

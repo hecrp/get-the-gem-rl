@@ -10,7 +10,7 @@ const OUTCOMES = [
 ];
 const LAYOUTS = { 'floor/spawn': 'suelo · puerta en la salida', 'floor/route': 'suelo · puerta en el camino',
   'ledge/spawn': 'cornisa · puerta en la salida', 'ledge/route': 'cornisa · puerta en el camino' };
-const KIND = { network: 'red sola', hybrid: 'red + planificador', planner: 'planificador' };
+const KIND = { network: 'red sola', hybrid: 'red + planificador', planner: 'planificador', human: 'humano' };
 const pp = (d, digits = 1) => (d == null ? '–' : `${d >= 0 ? '+' : '−'}${Math.abs(100 * d).toFixed(digits)}`);
 const pct = (p) => (p == null ? '–' : fmtPct(p, 1));
 const pval = (p) => (p == null ? '–' : p < 0.001 ? '<0,001' : p.toFixed(3).replace('.', ','));

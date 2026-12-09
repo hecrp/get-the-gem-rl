@@ -6,6 +6,8 @@ import { ticker, nextSpeed } from './clock.js';
 import { renderWall, maximizeFocused, restoreMaximized } from './wall.js';
 import { renderRuns, renderReplays, renderLevels, renderOperate } from './pages.js';
 import { renderResearch } from './research.js';
+import { renderRace } from './race.js';
+import { renderRaceStats } from './race_stats.js';
 import { toast } from './ui.js';
 
 const main = document.getElementById('main');
@@ -40,6 +42,7 @@ async function route() {
     else if (page === 'levels') cleanup = await renderLevels(main);
     else if (page === 'operate') cleanup = await renderOperate(main);
     else if (page === 'research') cleanup = await renderResearch(main);
+    else if (page === 'race') cleanup = await (parts[1] === 'stats' ? renderRaceStats(main) : renderRace(main));
     else cleanup = await renderWall(main, params);
   } catch (e) {
     console.error(e);
@@ -55,6 +58,7 @@ function indicators() {
 }
 
 function keys(e) {
+  if (document.body.dataset.racing) return;          // a race owns the keyboard
   if (e.target.closest('input, textarea, select, [contenteditable]') || e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key;
   if (k === ' ') { ticker.globalPaused = !ticker.globalPaused; toast(ticker.globalPaused ? '⏸ Pausa global' : '▶ Reanudado', 1200); }
@@ -64,7 +68,7 @@ function keys(e) {
   else if (k === 't') toggleTheme();
   else if (k === 'f' || k === 'F') maximizeFocused();
   else if (k === 'Escape') { if (!restoreMaximized()) return; }
-  else if ('123456'.includes(k)) location.hash = ['#/wall', '#/runs', '#/replays', '#/levels', '#/operate', '#/research'][Number(k) - 1];
+  else if ('1234567'.includes(k)) location.hash = ['#/wall', '#/runs', '#/replays', '#/levels', '#/operate', '#/research', '#/race'][Number(k) - 1];
   else return;
   e.preventDefault();
 }

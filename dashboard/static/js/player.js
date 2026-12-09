@@ -171,7 +171,7 @@ export class ReplayPlayer {
 
   renderHead() {
     const m = this.meta, o = outcomeLabel(m.outcome);
-    const runPill = m.run === '_reference' ? 'referencia' : m.run;
+    const runPill = { _reference: 'referencia', _race: 'carrera', _ghost: 'fantasma' }[m.run] || m.run;
     this.head.innerHTML = `
       <span class="num">${replayNumber(m.n)}</span>
       <span class="pill" title="${escapeHtml(m.run)}">${escapeHtml(runPill)}</span>
@@ -273,9 +273,9 @@ export class ReplayPlayer {
     ctx.font = '11px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     for (const ev of this.traj.events) {
       const x = Math.min(w - 5, Math.max(5, (ev.t / N) * w));
-      const glyph = { gem: '💎', won: '🚪', dead: '✘', timeout: '⏱' }[ev.type];
+      const glyph = { gem: '💎', won: '🚪', dead: '✘', death: '✘', timeout: '⏱' }[ev.type];
       if (!glyph || (ev.type === 'won' && this.level.win_condition === 'gem')) continue;
-      ctx.fillStyle = ev.type === 'dead' ? '#ef5b5b' : cs.getPropertyValue('--text');
+      ctx.fillStyle = ev.type === 'dead' || ev.type === 'death' ? '#ef5b5b' : cs.getPropertyValue('--text');
       ctx.fillText(glyph, x, 9);
     }
     ctx.fillStyle = cs.getPropertyValue('--text'); ctx.fillRect(Math.round((i / N) * w) - 1, 2, 2, 14);
@@ -326,6 +326,8 @@ export class ReplayPlayer {
 
 function ghostLabel(m) {
   if (m.run === '_reference') return 'referencia';
+  if (m.run === '_race') return `humano · ${m.source?.player || ''}`;
+  if (m.run === '_ghost') return `IA · ${m.source?.model_id || ''}`;
   const s = m.source || {};
   const at = s.kind === 'checkpoint' ? `@${s.env_steps != null ? (s.env_steps / 1e6).toFixed(2).replace('.', ',') + 'M' : 'u' + s.update}` : s.kind;
   return `${m.run} ${replayNumber(m.n)} · ${m.policy} ${at}`;

@@ -21,7 +21,7 @@ import math
 from collections import Counter
 from pathlib import Path
 
-from .stats import Z95, wilson
+from .stats import Z95, sign_test, wilson
 
 REGISTRY = 'research.json'
 MAX_PANEL_MAPS = 4096
@@ -100,12 +100,7 @@ def paired(a, b):
     d = (gained - lost) / n
     var = max((gained + lost) / n - d * d, 0.0) / n
     half = Z95 * math.sqrt(var)
-    p = None
-    if gained + lost:
-        # exact two-sided sign test on the discordant maps
-        m, k = gained + lost, min(gained, lost)
-        tail = sum(math.comb(m, i) for i in range(k + 1)) / 2 ** m
-        p = min(1.0, 2 * tail)
+    p = sign_test(gained, lost)              # on the discordant maps
     return {'n': n, 'gained': gained, 'lost': lost, 'diff': d, 'lo': d - half, 'hi': d + half, 'p': p}
 
 

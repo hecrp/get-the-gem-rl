@@ -137,7 +137,15 @@ class JobManager:
             cargs = dict(c.get('args') or {})
             cargs.setdefault('run', run)
             conts.append({'kind': c['kind'], 'args': job_schema.validate(c['kind'], cargs)})
-        if kind == 'train':
+        if kind == 'race-pool':
+            registry = read_json(run_dir / 'models.json') or {}
+            if args['model_id'] not in [m.get('id') for m in registry.get('models', [])]:
+                raise job_schema.JobError(
+                    f'model {args["model_id"]!r} is not in {run}/models.json: register it with '
+                    'python -m rl.ghosts --model DIR --model-id ID', 404, 'not_found')
+        elif kind == 'train':
+            if run == 'race':
+                raise job_schema.JobError('"race" is reserved for the race data')
             if run_dir.exists() and 'resume' not in args:
                 i = 2
                 while (self.runs_dir / f'{run}_{i}').exists():

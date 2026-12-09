@@ -15,6 +15,10 @@ NAME_RE = re.compile(r'^[A-Za-z0-9_.-]{1,64}$')
 LEVELS_RE = re.compile(r'^[1-9](-[1-9])?(,[1-9](-[1-9])?){0,8}$')
 CKPT_RE = re.compile(r'^(model\.pt|ckpt/update_\d{6}\.pt)$')
 PRESETS = ('tiny', 'small', 'wide', 'tall', 'large', 'huge')
+RACE_PRESETS = ('rooms_mv_4', 'rooms_mv_8', 'rooms_mv_8_hard', 'rooms_var_8', 'rooms_8_max',
+                'rooms_15_max')
+_ROOMS = '|'.join(RACE_PRESETS)
+RACE_PRESETS_RE = re.compile(rf'^({_ROOMS})(,({_ROOMS})){{0,5}}$')
 DEVICES = ('auto', 'cpu', 'mps', 'cuda')
 CORES = os.cpu_count() or 4
 
@@ -74,8 +78,15 @@ ROLLOUT = {
     'keep_replays': I(0, 64), 'workers': I(1, CORES), 'envs': I(1, 256),
 }
 SWEEP = dict(ROLLOUT, max_episodes=I(1, 20_000))
-SCHEMAS = {'train': TRAIN, 'rollout': ROLLOUT, 'sweep': SWEEP}
-MODULES = {'train': 'rl.ppo', 'rollout': 'rl.rollout', 'sweep': 'rl.rollout'}
+# Maps and ghosts for the race (rl.ghosts). Seeds stay in the evaluation and
+# human-pool ranges, never the training one.
+RACE_POOL = {
+    'model_id': Flag('str', pattern=NAME_RE), 'presets': Flag('str', pattern=RACE_PRESETS_RE),
+    'start_seed': I(70_000_000, 77_999_999), 'num': I(1, 1000), 'workers': I(1, CORES),
+}
+SCHEMAS = {'train': TRAIN, 'rollout': ROLLOUT, 'sweep': SWEEP, 'race-pool': RACE_POOL}
+MODULES = {'train': 'rl.ppo', 'rollout': 'rl.rollout', 'sweep': 'rl.rollout',
+           'race-pool': 'rl.ghosts'}
 
 
 def _value(key: str, flag: Flag, value):
@@ -122,6 +133,10 @@ def validate(kind: str, args) -> dict:
     if kind == 'train':
         if 'preset' in out and 'levels' in out:
             raise JobError('levels and preset are exclusive')
+    elif kind == 'race-pool':
+        if 'model_id' not in out:
+            raise JobError('model_id: required')
+        out.setdefault('presets', ','.join(RACE_PRESETS[:5]))
     else:
         if 'run' not in out:
             raise JobError('run: required')
@@ -132,6 +147,8 @@ def validate(kind: str, args) -> dict:
 
 def run_name(kind: str, args: dict) -> str:
     """The run a job writes to (as ``rl.ppo`` would name it)."""
+    if kind == 'race-pool':
+        return 'race'
     if kind != 'train':
         return args['run']
     if args.get('name'):
@@ -161,6 +178,10 @@ def argv(kind: str, args: dict, python: str, runs_dir: str) -> list[str]:
                 out += [flag, repr(value) if isinstance(value, float) else str(value)]
         out += ['--runs-dir', runs_dir]
         return out
+    if kind == 'race-pool':
+        for key, value in args.items():
+            out += ['--' + key.replace('_', '-'), str(value)]
+        return out + ['--out', os.path.join(runs_dir, 'race')]
     out += ['--mode', 'sweep' if kind == 'sweep' else 'replays']
     for key, value in args.items():
         if key == 'policy':

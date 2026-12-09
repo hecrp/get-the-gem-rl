@@ -78,6 +78,8 @@ Decoding lives in one place, `game/actions.py`:
 def decode_action(action: Action | int) -> tuple[int, bool]:  # (dx, jump)
 ```
 
+`keys_to_action(left, right, jump) -> Action` is the keyboard mapping shared by `play.py` and the race: opposite directions cancel out.
+
 `decode_action` accepts any `numbers.Integral` that is not a `bool` (so NumPy integer scalars work without importing NumPy) and validates the range through `Action(action)`. It raises `ValueError` for a `bool`, a non-integral value (floats, even `2.0`, strings, `None`, arrays) or an out-of-range integer. The engine has no analogue actions and no `action_space`.
 
 ## `PhysicsConfig`
@@ -291,7 +293,9 @@ Additive helpers; none of them changes `step()` or the state objects.
 
 - `Level.to_dict()` returns JSON-native data such that `Level.from_dict(level.to_dict())` is an equal level (tile levels keep their tiles, as `pcg.level_to_dict` does; others use rectangles). `game.level.canonical_json(obj)` is `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` and `game.level.level_hash(level)` is `"sha256:" + hexdigest` of the canonical text: a content address that is stable across processes and Python versions.
 - `Game.end_reason` is `None` while the episode runs, else `'hazard'`, `'fall'` (dead with the player below the world), `'won'` or `'timeout'`, derived from existing state with the precedence dead > won > timeout.
-- `game.replay.simulate(level, actions_rle, *, frame_skip=1, max_steps=FROM_LEVEL, physics=None, record=True)` replays RLE actions (`[[action, repeat], ...]`, each env step holding its action for `frame_skip` engine steps and stopping at the terminal step, exactly as `GemEnv`) and returns a `Trajectory`: positions and flags per state (index 0 = after reset), events (`gem`, `exit_open`, `won`, `dead` with its cause and hazard index, `timeout`), `result` (`'won'`, `'dead'`, `'timeout'` or `'incomplete'` if the actions run out), `end_reason`, `gem_step`, `win_step`, `death_xy` and the final `GameState`. `rle_encode`/`rle_decode` validate actions with the engine's rules. `reference_replays(solutions_dir)` turns `levels/solutions/` into replay records.
+- `game.replay.simulate(level, actions_rle, *, frame_skip=1, max_steps=FROM_LEVEL, physics=None, record=True, respawn=None)` replays RLE actions (`[[action, repeat], ...]`, each env step holding its action for `frame_skip` engine steps and stopping at the terminal step, exactly as `GemEnv`) and returns a `Trajectory`: positions and flags per state (index 0 = after reset), events (`gem`, `exit_open`, `won`, `dead` with its cause and hazard index, `timeout`), `result` (`'won'`, `'dead'`, `'timeout'` or `'incomplete'` if the actions run out), `end_reason`, `gem_step`, `win_step`, `death_xy` and the final `GameState`. `rle_encode`/`rle_decode` validate actions with the engine's rules. `reference_replays(solutions_dir)` turns `levels/solutions/` into replay records.
+- `respawn='start'` plays the restart rule as `GemEnv(respawn='start')` does: a death ends the env step it happens in, `restart_keep_clock` puts the player back and only a win or the time limit end the episode. The trajectory then also has `deaths`, `room_frames` and a `death` and a `respawn` event per death. With the default `None` the result is bit for bit what it was.
+- `game.rules` holds the rules of the room-chain game that sit on top of the engine: `restart_keep_clock(game)` (back to the spawn, gem in place, exit closed; the clock, which drives the movers, and the RNG keep running), `room_of(level, x, y)` and `RoomTimes(game)`, which notes the engine step of the first entry into each room.
 - `game.replay_store` holds the file conventions shared by recorders and readers (atomic JSON, tolerant JSON Lines, the level store and locked replay numbering). See [Dashboard](dashboard.md#data-formats).
 
 ## Determinism

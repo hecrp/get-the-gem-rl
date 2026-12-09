@@ -34,6 +34,8 @@ import torch
 from torch import nn
 
 from game.level import level_hash
+from game.replay import rle_encode
+from game.rules import RoomTimes
 
 DIRECTION = torch.tensor([0, 1, 2, 0, 1, 2])          # NOOP LEFT RIGHT JUMP LJUMP RJUMP
 JUMP = torch.tensor([0, 0, 0, 1, 1, 1])
@@ -53,13 +55,14 @@ def _agent(run, space=None):
     return _CACHE[key]
 
 
-def _setup(run, preset, seed, dial=None):
+def _setup(run, preset, seed, dial=None, level=None):
     from rl.ladder import level_for
     from rl.ppo import make_vec_env
     cfg = _config(run)
     if dial is not None:                    # a run trained with --risk-dial plays at this setting
         cfg.risk_dial_fixed = dial
-    level = level_for(preset, seed)
+    if level is None:
+        level = level_for(preset, seed)
     vec = make_vec_env([level], 1, cfg)
     env = vec.envs[0]
     obs, _ = env.reset(seed=seed, options={'level': level})
@@ -314,9 +317,11 @@ RESPAWN_BACK = 15         # decisions: respawn on a grounded state at least 1 s 
 
 
 @torch.no_grad()
-def evaluate_episode(job):
+def evaluate_episode(job, level=None):
     """One panel episode of the network alone. ``job`` is ``(run, preset, seed,
-    out[, temperature[, respawn[, clock[, dial]]]]])``; ``clock`` scales the level's
+    out[, temperature[, respawn[, clock[, dial[, save_actions]]]]])``; ``out``
+    None writes no row file, ``level`` is the map of ``(preset, seed)`` when the
+    caller already has it (generated here otherwise); ``clock`` scales the level's
     engine-step limit (1 = as generated). With ``respawn`` a death does not end the
     episode: the player is put back, still alive and keeping the gem, and
     plays on against the same clock. ``'back'`` (or True) puts it on the last
@@ -325,7 +330,10 @@ def evaluate_episode(job):
     ``rl.env.respawn_in_room``). The row then counts ``deaths`` and records
     ``deaths_before_win``, so the win rate with N lives is the share of wins
     with fewer than N deaths. Room-chain rows also record ``rooms`` and
-    ``rooms_reached`` (the furthest room entered, counted from 1)."""
+    ``rooms_reached`` (the furthest room entered, counted from 1). With
+    ``save_actions`` the row ends with ``actions`` (RLE of the decisions),
+    ``frame_skip`` and ``room_frames`` (the engine step of the first entry into
+    each room, ``game.rules.RoomTimes``)."""
     from dataclasses import replace
 
     from pcg import GenerationError
@@ -338,8 +346,9 @@ def evaluate_episode(job):
     respawn = 'back' if respawn is True else (respawn or None)
     clock = rest[2] if len(rest) > 2 else 1.0
     dial = rest[3] if len(rest) > 3 else None
-    path = Path(out) / f'{preset}_{seed}.json'
-    if path.exists():
+    save_actions = bool(rest[4]) if len(rest) > 4 else False
+    path = None if out is None else Path(out) / f'{preset}_{seed}.json'
+    if path is not None and path.exists():
         return json.loads(path.read_text())
     torch.set_num_threads(1)
     try:
@@ -347,10 +356,12 @@ def evaluate_episode(job):
             return _planner_episode(preset, seed, path)
         if run == 'route':
             return _route_episode(preset, seed, path)
-        level, vec, env, obs = _setup(run, preset, seed, dial)
+        given = {} if level is None else {'level': level}
+        level, vec, env, obs = _setup(run, preset, seed, dial, **given)
     except (GenerationError, GenerationErrorV2, GenerationErrorRooms) as e:
         row = dict(seed=seed, preset=preset, outcome='unbuildable', gem=False, error=str(e))
-        path.write_text(json.dumps(row))
+        if path is not None:
+            path.write_text(json.dumps(row))
         return row
     agent = _agent(run, vec.single_observation_space)
     game = env.unwrapped.game
@@ -367,6 +378,16 @@ def evaluate_episode(job):
     grounded = []                   # (decision, snapshot) of grounded states
     deaths = 0
     t = 0
+    if save_actions:
+        actions = []
+        times = RoomTimes(game)
+        engine_step = game.step
+
+        def observed_step(a):               # room entries are per engine frame
+            result = engine_step(a)
+            times.observe(game)
+            return result
+        game.step = observed_step
     while True:
         logp, mem = _probs(agent, obs, mem)
         if temperature == 0:
@@ -382,6 +403,8 @@ def evaluate_episode(job):
             del grounded[:-64]
         obs, _, term, trunc, info = env.step(action)
         t += 1
+        if save_actions:
+            actions.append(action)
         if rooms:
             pl = game.player
             reached = max(reached, room_of(level, pl.x + pl.w / 2, pl.y + pl.h / 2))
@@ -397,6 +420,8 @@ def evaluate_episode(job):
                                         won=False, timeout=False))
                 obs, _, term, trunc, _ = env.step(0)        # observe from the new place
                 t += 1
+                if save_actions:
+                    actions.append(0)
         if term or trunc:
             break
     row = dict(seed=seed, preset=preset, layout=layout(level), hash=level_hash(level),
@@ -408,8 +433,13 @@ def evaluate_episode(job):
         row['dial'] = dial
     if rooms:
         row.update(rooms=len(rooms), rooms_reached=reached + 1)
+    if save_actions:
+        row.update(actions=rle_encode(actions), frame_skip=env.unwrapped.frame_skip,
+                   room_frames=times.frames)
+        game.step = engine_step
     vec.close()
-    path.write_text(json.dumps(row))
+    if path is not None:
+        path.write_text(json.dumps(row))
     return row
 
 
@@ -448,7 +478,8 @@ def evaluate(a):
     from collections import Counter
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    jobs = [(a.model, preset, seed, str(out), a.temperature, a.respawn, a.clock, a.dial)
+    jobs = [(a.model, preset, seed, str(out), a.temperature, a.respawn, a.clock, a.dial,
+             a.save_actions)
             for preset, start, count in _panels(a.panel) for seed in range(start, start + count)]
     with ProcessPoolExecutor(a.workers) as pool:
         rows = list(pool.map(evaluate_episode, jobs))
@@ -501,6 +532,9 @@ def main(argv=None):
                         "gem in place (the restart rule)")
     e.add_argument('--dial', type=float, default=None,
                    help='risk dial of a run trained with --risk-dial (rl.risk_dial)')
+    e.add_argument('--save-actions', action='store_true',
+                   help="end each network row with 'actions' (RLE of the decisions), 'frame_skip' "
+                        "and 'room_frames' (engine step of the first entry into each room)")
     e.add_argument('--clock', type=float, default=1.0,
                    help="scale every level's engine-step limit (network episodes only)")
     e.add_argument('--out', required=True)

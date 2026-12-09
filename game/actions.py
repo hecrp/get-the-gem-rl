@@ -24,3 +24,13 @@ def decode_action(action: Action | int) -> tuple[int, bool]:
     if isinstance(action, bool) or not isinstance(action, numbers.Integral):
         raise ValueError(f'action: expected Action or int, got {action!r}')
     return _DECODE[Action(int(action))]
+
+
+def keys_to_action(left: bool, right: bool, jump: bool) -> Action:
+    """The action of three held keys. Opposite directions cancel; holding jump
+    uses the engine's normal semantics."""
+    if left == right:
+        return Action.JUMP if jump else Action.NOOP
+    if left:
+        return Action.LEFT_JUMP if jump else Action.LEFT
+    return Action.RIGHT_JUMP if jump else Action.RIGHT

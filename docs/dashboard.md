@@ -3,12 +3,12 @@
 A local web interface to **operate** and **observe** RL runs: a wall of tiles that replays episodes, plots training curves with confidence intervals, shows generalisation, sweeps and heat maps, and starts, stops and resumes training from the browser.
 
 ```bash
-python -m pip install -r requirements-dashboard.txt     # fastapi, uvicorn (+ httpx for tests)
+python -m pip install -r requirements-dashboard.txt     # fastapi, uvicorn, wsproto (+ httpx for tests)
 python -m dashboard                                    # http://127.0.0.1:8765
 python -m dashboard --demo                             # synthetic data, no PyTorch needed
 ```
 
-The server reads `runs/` (the file system is the only source of truth; there is no database) and never imports PyTorch: everything that needs the model runs as a subprocess (`python -m rl.ppo`, `python -m rl.rollout`).
+The server reads `runs/` (the file system is the only source of truth; there is no database) and never imports PyTorch: everything that needs the model runs as a subprocess (`python -m rl.ppo`, `python -m rl.rollout`, `python -m rl.ghosts`). You can also play against the network: see [Race](race.md).
 
 ## Contents
 
@@ -51,7 +51,7 @@ A replay is not a video: it is **a level plus a sequence of actions**. The engin
 
 ## The interface
 
-The top bar has **Wall** · **Runs** · **Replays** · **Levels** · **Operate**, a live indicator (`● 2 active runs`, `SSE connected`), a theme toggle (dark by default, light by `prefers-color-scheme` or toggle) and a keyboard help sheet (`?`).
+The top bar has **Wall** · **Runs** · **Replays** · **Levels** · **Operate** · **Research** · **Race**, a live indicator (`● 2 active runs`, `SSE connected`), a theme toggle (dark by default, light by `prefers-color-scheme` or toggle) and a keyboard help sheet (`?`).
 
 ### The wall
 
@@ -89,6 +89,7 @@ Header: `#0412`, run, result with icon (`✔ victoria`, `✘ pinchos`, `✘ vac�
 - **Levels**: the nine built-in levels with their solutions, a generator explorer (preset, seed, previous/next, advanced config) and an expressive-range scatter over N seeds.
 - **Operate**: forms to train, record replays and sweep (every flag of the whitelist, with ranges), the job queue and logs.
 - **Research** (`#/research`, key 6): agents evaluated on fixed map panels, compared with a baseline and a ceiling. Per panel and preset: headline tiles (baseline, best trained network, ceiling, share of the gap closed), win rates with Wilson intervals, the paired difference against the baseline (maps won only by each side, sign test), win rate per round for agent series such as DAgger arms, how episodes end, win rate per map layout, DAgger diagnostics and a full table. Partial evaluations are marked and refresh every 20 s. The page reads `runs/research.json`; its format is documented in `dashboard/research.py`.
+- **Race** (`#/race`, key 7): play a room-chain map against the network's ghost, and the statistics of those races. See [Race](race.md).
 
 ## Recording replays and sweeps
 
@@ -167,10 +168,12 @@ JSON unless noted; errors are `{"error": "<code>", "detail": "…"}`. Resources 
 | `GET /api/levels/expressive?preset=&start=&n=` | `pcg.metrics` over N seeds (cached) |
 | `GET /api/sweeps/{run}`, `/api/sweeps/{run}/{tag}/summary`, `/api/sweeps/{run}/{tag}/heatmap?level=&layer=` | sweeps, their aggregates and heat maps |
 | `GET /api/jobs`, `/api/jobs/schema`, `/api/jobs/{id}`, `/api/jobs/{id}/log?tail=` | jobs, the flag whitelist, a job, its log (text) |
-| `POST /api/jobs` | `{kind: "train"\|"rollout"\|"sweep", args: {...}, then?: [...]}` → `202` |
+| `POST /api/jobs` | `{kind: "train"\|"rollout"\|"sweep"\|"race-pool", args: {...}, then?: [...]}` → `202` |
 | `DELETE /api/jobs/{id}` | `SIGTERM` (clean stop); `?force=1`, 30 s later, `SIGKILL` |
 | `GET /api/research` | panels of `runs/research.json` with per-agent win, gem and outcome counts, per-layout rates and paired comparisons against the baseline and ceiling (`{available: false}` without a registry) |
 | `GET /api/events` | server-sent events: `run.updated`, `job.updated`, `replay.added`, `heartbeat` every 15 s |
+
+The routes under `/api/race/` and the WebSocket `/api/race/play` are listed in [Race](race.md#http-and-websocket-api). The virtual runs `_race` and `_ghost` serve races and ghosts to the replay player.
 
 Limits: trajectory responses up to 8 MB (else `413`), `limit` up to 500, request bodies up to 64 KB.
 
@@ -226,12 +229,17 @@ The dashboard extended the core only additively; physics, actions, level formats
 | `rl/env.py` | `info["level_ref"]` on every `reset` and `step`; `GemEnv.level_ref`; `rl.env.level_ref(hint, level)` |
 | `rl/rollout.py` | new: replays and sweeps from a checkpoint |
 | `rl/ppo.py` | `status.json`, `metrics.jsonl`, signals, `--ckpt-every`, `--replay-every`, `--resume`, `--group`, `--runs-dir` |
+| `game/rules.py` | new, for the race: `restart_keep_clock`, `room_of`, `RoomTimes` (moved from or shared with `rl/env.py`) |
+| `game/actions.py` | `keys_to_action` (moved from `play.py`) |
+| `game/replay.py` | `simulate(..., respawn=None\|'start')`; with `'start'` the trajectory counts `deaths` and `room_frames` and has `death`/`respawn` events |
+| `rl/expert_iteration.py` | `evaluate --save-actions` (rows gain `actions`, `frame_skip`, `room_frames`) |
+| `rl/ghosts.py` | new: maps and ghosts for the race |
 
 Public contract changes: `info` of `GemEnv` gains `level_ref`; runs gain `status.json` and `metrics.jsonl`; `config.json` gains the new flags' keys. `progress.csv`, `eval.json` and `model.pt` keep their format.
 
 ## Security
 
-The server binds to loopback only and rejects requests whose `Host` is not loopback (DNS rebinding). `POST`/`DELETE` need an `Origin` equal to the server itself and the `X-Dashboard-Token` printed at start-up and embedded in the served page (CSRF). Jobs are validated against a whitelist of flags with type and range (`dashboard/job_schema.py`; anything else is `422`), run names must match `[A-Za-z0-9_.-]{1,64}` and not start with `_`, an existing run is never overwritten (`409`), and jobs are started with an argument list (never a shell), the repository as working directory and a minimal environment.
+The server binds to loopback only and rejects requests whose `Host` is not loopback (DNS rebinding). `POST`/`DELETE` need an `Origin` equal to the server itself and the `X-Dashboard-Token` printed at start-up and embedded in the served page (CSRF). Jobs are validated against a whitelist of flags with type and range (`dashboard/job_schema.py`; anything else is `422`), run names must match `[A-Za-z0-9_.-]{1,64}` and not start with `_`, an existing run is never overwritten (`409`), and jobs are started with an argument list (never a shell), the repository as working directory and a minimal environment. The race WebSocket applies the same three checks (loopback `Host`, same `Origin`, token) before accepting.
 
 ## Performance
 

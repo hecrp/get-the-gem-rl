@@ -36,6 +36,16 @@ def newcombe(k1: int, n1: int, k2: int, n2: int, z: float = Z95) -> dict:
     return {'d': d, 'lo': lo, 'hi': hi, 'n1': n1, 'n2': n2}
 
 
+def sign_test(a: int, b: int):
+    """Exact two-sided sign test of ``a`` against ``b`` discordant outcomes;
+    ``None`` with no outcomes."""
+    m = a + b
+    if not m:
+        return None
+    tail = sum(math.comb(m, i) for i in range(min(a, b) + 1)) / 2 ** m
+    return min(1.0, 2 * tail)
+
+
 def quantile(sorted_values: Sequence[float], q: float):
     """Linear-interpolation quantile (numpy's default) of sorted values."""
     n = len(sorted_values)

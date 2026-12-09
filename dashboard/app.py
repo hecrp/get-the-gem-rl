@@ -29,6 +29,7 @@ from game.replay_store import read_json, read_jsonl
 from rendering import palette
 
 from . import __version__, job_schema, research
+from .race import Race, attach as attach_race
 from .analytics import group_bands, heatmap, sweep_summary
 from .jobs import JobManager, find_train_python
 from .stats import lttb
@@ -86,7 +87,8 @@ class Hub:
 
 def create_app(runs_dir, *, demo: bool = False, train_python: str | None = None,
                token: str | None = None, watch: bool = True, poll_s: float = 1.0,
-               heartbeat_s: float = 15.0, find_python: bool = True) -> FastAPI:
+               heartbeat_s: float = 15.0, find_python: bool = True,
+               race_options: dict | None = None) -> FastAPI:
     runs_dir = Path(runs_dir)
     runs_dir.mkdir(parents=True, exist_ok=True)
     token = token or secrets.token_urlsafe(24)
@@ -144,6 +146,9 @@ def create_app(runs_dir, *, demo: bool = False, train_python: str | None = None,
     app = FastAPI(title='Get the Gem dashboard', version=__version__, lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.jobs, app.state.hub, app.state.token = store, jobs, hub, token
+    race = app.state.race = Race(store, **(race_options or {}))
+    attach_race(app, race, token, _host_ok)
+    store.virtual = {'_race': race.human_replay, '_ghost': race.ghost_replay}
 
     # -- errors -------------------------------------------------------------------
 

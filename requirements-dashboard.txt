@@ -3,5 +3,7 @@
 # interpreter that has requirements-train.txt (see docs/dashboard.md).
 fastapi==0.165.0
 uvicorn==0.54.0
+# WebSocket support for uvicorn: the race page (/api/race/play).
+wsproto==1.3.2
 # Tests only (fastapi.testclient / live SSE tests).
 httpx==0.28.1
